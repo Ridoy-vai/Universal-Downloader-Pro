@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: universal-downloader-pro-api
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start:api
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DEPLOYMENT_MODE
+        value: render-free
+      - key: WORKER_MODE
+        value: embedded
+      - key: ALLOW_MEDIA_EXECUTION_ON_RENDER_FREE
+        value: "false"
+      - key: REDIS_QUEUE_ENABLED
+        value: "false"
+      - key: MONGODB_URI
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: JWT_ACCESS_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: COOKIE_HMAC_SECRET
+        generateValue: true
