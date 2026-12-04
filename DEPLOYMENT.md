@@ -66,7 +66,7 @@ Upstash Free provides serverless Redis with a **500,000 commands/month** ceiling
    - **Build Command**: `npm ci && npm run render:install-tools && npm run build`
    - **Start Command**: `npm run start:api`
    - **Health Check Path**: `/api/health`
-3. Configure Environment Variables (see `.env.render.example`):
+3. Configure these values individually in the Render service's Environment settings. Do not upload `.env` or commit it to Git:
    - `NODE_ENV=production`
    - `DEPLOYMENT_MODE=render-free`
    - `WORKER_MODE=embedded`
@@ -85,6 +85,8 @@ Upstash Free provides serverless Redis with a **500,000 commands/month** ceiling
    - `FRONTEND_URL=https://<your-vercel-app>.vercel.app`
    - `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, `COOKIE_HMAC_SECRET` (64-char random hex)
    - Optional: `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` (Authorized Redirect URI: `https://<your-render-service>.onrender.com/api/auth/google/callback`)
+   - If configured locally and needed in production: `RESEND_API_KEY` + `EMAIL_FROM`, and `REDIS_URL` (keep `REDIS_QUEUE_ENABLED=false` for the Free Blueprint). `TEMP_DOWNLOADS_DIR` is optional; do not transfer a Windows path.
+   - Render assigns `PORT`. Do not copy any `VITE_*` or `NEXT_PUBLIC_*` values into the backend service; those are frontend build settings.
 4. Verify `https://<your-render-service>.onrender.com/api/health` returns JSON with `"ok": true` and `"deploymentMode": "render-free"`.
 
 ### Render Free media toolchain and enforced limits
@@ -112,16 +114,20 @@ Render Free media extraction is an experimental compatibility path only. This re
 
 1. In [Vercel](https://vercel.com/), import the same GitHub repository.
 2. Framework Preset: **Vite** (Output directory: `dist`, Build command: `npm run build`). `/vercel.json` is already included for React Router SPA rewrites.
-3. Add Environment Variables (see `.env.vercel.example`):
+3. Add frontend build variables individually in Vercel's Environment Variables settings. Do not upload the backend `.env` file:
    - `NEXT_PUBLIC_API_URL=https://<your-render-service>.onrender.com` (no trailing slash)
-   - Add the frontend advertisement variables described below when configuring ads.
+   - Or use `VITE_API_URL` instead; the frontend reads both names.
+   - `VITE_AD_MODE=test` for test placeholders, or `disabled` to show no ads.
+   - `VITE_ADSENSE_CLIENT_ID` only when building with `VITE_AD_MODE=adsense`.
+   - Optional `VITE_AD_SLOT_*` values only when using manual display units.
+   - Never add MongoDB, JWT, cookie, OAuth client-secret, Resend, or Redis credentials to Vercel. Only the API URL, ad mode, public AdSense publisher ID, and public ad slot IDs belong in frontend build settings.
 4. Deploy. Update `FRONTEND_URL` on Render to match your exact `https://*.vercel.app` domain so CORS and Google OAuth redirects work with cookies enabled.
 
 ### Advertisement Modes and AdSense Setup
 
 The advertisement provider is configured in the frontend build environment. `VITE_` values are public client-side configuration, not secrets. Do not put backend credentials in these variables.
 
-- **Local test placeholders** (default in `.env.example`): `VITE_AD_MODE=test`. The layouts are clearly marked `TEST ADVERTISEMENT`; they have no links, do not load Google's script, and do not record impressions or clicks.
+- **Local test placeholders**: set `VITE_AD_MODE=test` in the local `.env`. The layouts are clearly marked `TEST ADVERTISEMENT`; they have no links, do not load Google's script, and do not record impressions or clicks.
 - **Disable ads**: set `VITE_AD_MODE=disabled`, or disable advertisements globally / individual placements in the admin Advertisement controls. Admins can choose `environment`, `disabled`, `test`, or `adsense` as a runtime override. To keep test mode isolated, an admin override cannot activate AdSense unless the frontend was built with `VITE_AD_MODE=adsense`.
 - **Prepare Auto Ads**: after Google approves the account and the exact domain, set `VITE_AD_MODE=adsense` and `VITE_ADSENSE_CLIENT_ID=ca-pub-...`. Then, in the AdSense dashboard, add/verify the domain and enable **Auto ads** for that site. In the Admin Console's Advertisements tab, enable global ads and **Google AdSense Auto Ads**. Auto Ads uses only that publisher ID; no `VITE_AD_SLOT_*` value is required. The app injects the official script once when an eligible Privacy or Terms route is reached, subject to consent and placement settings. Google chooses whether and where eligible ads serve; the app does not guarantee an impression or exact placement.
 
@@ -155,11 +161,10 @@ To test real multi-resolution MP4/MP3 extractions locally using your Windows har
    winget install yt-dlp.yt-dlp
    winget install Gyan.FFmpeg
    ```
-   Or download `yt-dlp.exe` and `ffmpeg.exe` and point `YTDLP_PATH` / `FFMPEG_PATH` in `.env` (see `.env.windows.example`).
+   Or download `yt-dlp.exe` and `ffmpeg.exe` and point `YTDLP_PATH` / `FFMPEG_PATH` in the existing local `.env`.
    `FFMPEG_PATH` is passed to yt-dlp as `--ffmpeg-location`; keep `ffprobe.exe` beside it or available on `PATH`. Completed outputs are resolved from yt-dlp's post-move path and validated for the expected container and media streams before they are offered for download. Physical output filenames are Windows-safe, preserve Unicode, and are limited to 150 characters including the extension; only the filename is shortened, not the displayed media title.
-3. Copy `.env.windows.example` to `.env`:
+3. Keep the existing `.env` as the only local environment file; edit it only when a local setting needs to change. Never copy it into Git:
    ```powershell
-   copy .env.windows.example .env
    npm install
    ```
 4. **Single-process dev mode** (`WORKER_MODE=embedded`):
@@ -220,8 +225,8 @@ When ready for unrestricted 1080p/4K/playlist/batch extraction:
    ```bash
    git clone <your-repo-url> /var/www/universal-downloader-pro
    cd /var/www/universal-downloader-pro
-   cp .env.vps.example .env
-   # Edit .env with your MongoDB Atlas URI, domains, and generated 64-hex secrets
+   # Create /var/www/universal-downloader-pro/.env directly on the VPS and enter
+   # the backend settings using a secure editor; do not copy it into the repository.
    npm ci && npm run build
    ```
 3. **Run separated API and Worker under PM2**:

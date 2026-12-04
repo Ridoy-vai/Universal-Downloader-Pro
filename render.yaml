@@ -40,8 +40,8 @@ services:
       - key: APP_URL
         sync: false
       - key: JWT_ACCESS_SECRET
-        generateValue: true
+        sync: false
       - key: JWT_REFRESH_SECRET
-        generateValue: true
+        sync: false
       - key: COOKIE_HMAC_SECRET
-        generateValue: true
+        sync: false
