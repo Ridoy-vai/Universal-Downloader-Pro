@@ -22,6 +22,7 @@ import { repo, type HistoryOwner, type Repository, type StoredJob } from '../ser
 import { TemporaryStorageBusyError } from '../services/tempStorage';
 import { createDownloadStartHandler, toPublicJob } from './downloadStart';
 import { assertSafePublicUrl, resolveSafeDownloadPath } from '../utils/ssrf';
+import { getMediaUrlLogFields } from '../utils/mediaUrlDiagnostics';
 import {
   filterFormatsByMaxQuality,
   MAX_DOWNLOAD_URL_LENGTH,
@@ -207,7 +208,12 @@ router.get('/capabilities', pollingLimiter, (_req, res) => {
 });
 
 router.post('/analyze', metadataExtractionLimiter, asyncHandler(async (req: AuthenticatedRequest, res) => {
-  const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
+  const url = rawUrl.trim();
+  console.info('[Media URL] Analyze request received', {
+    ...getMediaUrlLogFields(rawUrl),
+    trimmedUrlLength: url.length,
+  });
   if (!url) {
     res.status(400).json({ error: 'Please paste a public video or audio URL.' });
     return;

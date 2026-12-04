@@ -1,11 +1,14 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { RENDER_FREE_LIMITS, resolveEngineMode } from '../config/capabilities';
 import { ENV } from '../config/env';
 import { assertSafePublicUrl, resolveSafeDownloadPath } from '../utils/ssrf';
 import { createOutputFilename } from '../utils/filenames';
+import {
+  getMediaUrlLogFields,
+  redactArgv,
+} from '../utils/mediaUrlDiagnostics';
 import { terminateProcessTree } from '../utils/processTree';
 import { detectPlatform, isPlaylistUrl } from '../../shared/downloaderLogic';
 import type {
@@ -17,10 +20,130 @@ import type {
   VideoQuality,
 } from '../../shared/types';
 
-const execFileAsync = promisify(execFile);
-
 const FALLBACK_THUMB = '/src/assets/images/sample_video_thumb_1796195767400.jpg';
 const MAX_PROCESS_OUTPUT_CHARS = 12_000;
+const ANALYZE_TIMEOUT_MS = 45_000;
+const MAX_ANALYZE_STDOUT_BYTES = 64 * 1024 * 1024;
+const MAX_ANALYZE_ERROR_DETAIL_CHARS = 320;
+
+export interface YtDlpArgOptions {
+  jsRuntime?: string | null;
+  cookiesPath?: string | null;
+}
+
+export interface YtDlpAnalyzeProcessResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  outputExceeded: boolean;
+  processError: string | null;
+  errorCode: string | null;
+}
+
+export interface AnalyzeMediaDependencies {
+  ytdlpBin?: string | null;
+  assertSafeUrl?: (rawUrl: string) => Promise<URL>;
+  runAnalyzeProcess?: (
+    executable: string,
+    args: string[],
+    options: { timeoutMs: number; maxStdoutBytes: number }
+  ) => Promise<YtDlpAnalyzeProcessResult>;
+  jsRuntime?: string | null;
+  cookiesPath?: string | null;
+}
+
+/** Resolve the current Node.js binary as a yt-dlp --js-runtimes value when running under Node. */
+export function resolveNodeJsRuntimeArg(execPath: string = process.execPath): string | null {
+  const trimmed = execPath.trim();
+  if (!trimmed) return null;
+  const base = path.basename(trimmed).toLowerCase();
+  if (base === 'node' || base === 'node.exe' || base.startsWith('node-')) {
+    return `node:${trimmed}`;
+  }
+  return null;
+}
+
+function appendSharedYtDlpArgs(args: string[], options: YtDlpArgOptions = {}): void {
+  const jsRuntime =
+    options.jsRuntime === undefined ? resolveNodeJsRuntimeArg() : options.jsRuntime;
+  if (jsRuntime) {
+    args.push('--js-runtimes', jsRuntime);
+  }
+  const cookiesPath =
+    options.cookiesPath === undefined ? ENV.YTDLP_COOKIES_PATH : options.cookiesPath;
+  if (cookiesPath && fs.existsSync(cookiesPath)) {
+    args.push('--cookies', cookiesPath);
+  }
+}
+
+/** Build the spawn argument array for yt-dlp metadata inspection without shell interpolation. */
+export function buildYtDlpAnalyzeArgs(
+  url: string,
+  options: YtDlpArgOptions = {}
+): string[] {
+  const args = ['--dump-single-json', '--no-warnings', '--flat-playlist'];
+  appendSharedYtDlpArgs(args, options);
+  args.push('--', url);
+  return args;
+}
+
+/** Build the spawn argument array for yt-dlp media extraction without shell interpolation. */
+export function buildYtDlpExtractArgs(
+  params: {
+    url: string;
+    format: MediaFormat;
+    quality: string;
+    outputTemplate: string;
+    ffmpegBin?: string | null;
+    maxFileSizeMb?: number;
+  },
+  options: YtDlpArgOptions = {}
+): string[] {
+  const heightMap: Record<string, string> = {
+    '360p': '360',
+    '480p': '480',
+    '720p': '720',
+    '1080p': '1080',
+    '1440p': '1440',
+    '2160p': '2160',
+  };
+  const args: string[] = [
+    '--newline',
+    '--no-playlist',
+    '--max-filesize',
+    `${params.maxFileSizeMb ?? ENV.MAX_FILE_SIZE_MB}M`,
+    '--print',
+    'after_move:filepath',
+    '--progress',
+  ];
+  const ffmpegBin = params.ffmpegBin === undefined ? ENV.FFMPEG_BIN : params.ffmpegBin;
+  if (ffmpegBin) {
+    args.push('--ffmpeg-location', ffmpegBin);
+  }
+  appendSharedYtDlpArgs(args, options);
+  if (params.format === 'mp3') {
+    const bitrate = (params.quality as AudioQuality).replace('kbps', '') || '192';
+    args.push(
+      '-x',
+      '--audio-format',
+      'mp3',
+      '--audio-quality',
+      `${bitrate}K`,
+      '-o',
+      params.outputTemplate
+    );
+  } else {
+    const h = heightMap[params.quality];
+    const formatSelector = h
+      ? `bestvideo[height<=${h}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${h}][ext=mp4]`
+      : 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]';
+    args.push('-f', formatSelector, '--merge-output-format', 'mp4', '-o', params.outputTemplate);
+  }
+  args.push('--', params.url);
+  return args;
+}
 
 function appendOutputTail(current: string, chunk: Buffer): string {
   const updated = current + chunk.toString();
@@ -30,7 +153,11 @@ function appendOutputTail(current: string, chunk: Buffer): string {
 }
 
 function sanitizeProcessOutput(value: string, sourceUrl: string): string {
-  return value
+  const tail =
+    value.length > MAX_PROCESS_OUTPUT_CHARS * 2
+      ? value.slice(-MAX_PROCESS_OUTPUT_CHARS * 2)
+      : value;
+  return tail
     .replaceAll(sourceUrl, '[media URL redacted]')
     .replace(/https?:\/\/[^\s"'<>]+/gi, '[URL redacted]')
     .replace(
@@ -84,6 +211,8 @@ function logYtDlpFailure(details: {
   quality: string;
   outputDirectory: string;
   expectedOutputPath: string;
+  args: string[];
+  urlArgIndex: number;
   exitCode: number | null;
   signal: NodeJS.Signals | null;
   timedOut: boolean;
@@ -101,27 +230,31 @@ function logYtDlpFailure(details: {
     : undefined;
   const directoryEntries = getDirectoryEntries(details.outputDirectory);
 
-  if (ENV.NODE_ENV !== 'production') {
-    console.error('[yt-dlp] Extraction failed', {
-      jobId: details.jobId,
-      executable: details.executable,
-      ffmpegLocation: details.ffmpegLocation,
-      format: details.format,
-      quality: details.quality,
-      outputDirectory: details.outputDirectory,
-      expectedOutputPath: details.expectedOutputPath,
-      directoryEntries,
-      exitCode: details.exitCode,
-      signal: details.signal,
-      timedOut: details.timedOut,
-      cancelled: details.cancelled,
-      maxFileSizeMb: details.maxFileSizeMb,
-      timeoutMs: details.timeoutMs,
-      processError: safeProcessError,
-      stdout: safeOutput,
-      stderr: safeError,
-    });
-  }
+  console.error('[yt-dlp] Extraction failed', {
+    jobId: details.jobId,
+    executable: details.executable,
+    ffmpegLocation: details.ffmpegLocation,
+    format: details.format,
+    quality: details.quality,
+    outputDirectory: details.outputDirectory,
+    expectedOutputPath: details.expectedOutputPath,
+    directoryEntries,
+    ...getMediaUrlLogFields(details.sourceUrl),
+    argv: redactArgv(details.args, details.urlArgIndex),
+    urlArgIndex: details.urlArgIndex,
+    urlArgCount: details.args.filter((arg) => arg === details.sourceUrl).length,
+    urlArgLength: details.args[details.urlArgIndex]?.length ?? null,
+    shell: false,
+    exitCode: details.exitCode,
+    signal: details.signal,
+    timedOut: details.timedOut,
+    cancelled: details.cancelled,
+    maxFileSizeMb: details.maxFileSizeMb,
+    timeoutMs: details.timeoutMs,
+    processError: safeProcessError,
+    stdout: safeOutput,
+    stderr: safeError,
+  });
 
   return [safeProcessError, safeError, safeOutput].filter(Boolean).join('\n').slice(-MAX_PROCESS_OUTPUT_CHARS);
 }
@@ -334,113 +467,354 @@ function mapHeightToQuality(height: number): VideoQuality | null {
   return null;
 }
 
-export async function analyzeMediaUrl(rawUrl: string): Promise<MediaMetadata> {
-  const safeUrl = (await assertSafePublicUrl(rawUrl)).toString();
-  const platform = detectPlatform(safeUrl);
+function clipDiagnosticText(text: string, maxChars = MAX_ANALYZE_ERROR_DETAIL_CHARS): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, maxChars - 3)}...`;
+}
 
-  if (ENV.YTDLP_BIN) {
-    try {
-      const { stdout } = await execFileAsync(
-        ENV.YTDLP_BIN,
-        [
-          '--dump-single-json',
-          '--no-warnings',
-          '--no-check-certificates',
-          '--flat-playlist',
-          safeUrl,
-        ],
-        { timeout: 25_000, maxBuffer: 10 * 1024 * 1024 }
-      );
-      const info = JSON.parse(stdout);
-      const isPlaylist = info._type === 'playlist' && Array.isArray(info.entries);
+function extractPrimaryErrorText(sanitizedStderr: string): string {
+  const lines = sanitizedStderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return '';
+  const errorLines = lines.filter((line) => /^ERROR:/i.test(line));
+  const selected = errorLines.length > 0 ? errorLines : lines.slice(-3);
+  return clipDiagnosticText(selected.join(' '));
+}
 
-      if (isPlaylist) {
-        const entries: PlaylistEntry[] = info.entries.slice(0, 25).map((e: any, idx: number) => ({
-          index: idx + 1,
-          id: String(e.id || idx + 1),
-          title: String(e.title || `Playlist Item ${idx + 1}`),
-          url: e.url?.startsWith('http') ? e.url : safeUrl,
-          durationSeconds: typeof e.duration === 'number' ? e.duration : null,
-          thumbnailUrl: e.thumbnails?.[0]?.url || FALLBACK_THUMB,
-        }));
-        return {
-          url: safeUrl,
-          platform,
-          title: String(info.title || `${platform} Playlist`),
-          channelName: String(info.uploader || info.channel || `${platform} Creator`),
-          durationSeconds: null,
-          thumbnailUrl: entries[0]?.thumbnailUrl || FALLBACK_THUMB,
-          isPlaylist: true,
-          playlistTitle: String(info.title || `${platform} Playlist`),
-          playlistCount: info.entries.length,
-          playlistEntries: entries,
-          availableVideoFormats: DEFAULT_VIDEO_FORMATS,
-          availableAudioFormats: DEFAULT_AUDIO_FORMATS,
-          engineMode: 'yt-dlp',
-        };
-      }
+/** Build a sanitized, actionable error message for failed yt-dlp metadata inspection. */
+export function formatYtDlpAnalyzeError(params: {
+  platform: string;
+  sourceUrl: string;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  outputExceeded: boolean;
+  timeoutMs: number;
+  maxStdoutBytes: number;
+  stderr: string;
+  processError?: string | null;
+  errorCode?: string | null;
+  jsonParseError?: string | null;
+}): string {
+  const sanitizedStderr = sanitizeProcessOutput(params.stderr, params.sourceUrl);
+  const stderrDetail = extractPrimaryErrorText(sanitizedStderr);
+  const safeProcessError = params.processError
+    ? clipDiagnosticText(sanitizeProcessOutput(params.processError, params.sourceUrl))
+    : '';
 
-      // Extract genuinely available qualities from yt-dlp formats list
-      const seenQualities = new Map<VideoQuality, FormatOption>();
-      const formatsList: any[] = Array.isArray(info.formats) ? info.formats : [];
-      for (const fmt of formatsList) {
-        if (typeof fmt.height === 'number' && fmt.vcodec && fmt.vcodec !== 'none') {
-          const q = mapHeightToQuality(fmt.height);
-          if (q && !seenQualities.has(q)) {
-            const size =
-              typeof fmt.filesize === 'number'
-                ? fmt.filesize
-                : typeof fmt.filesize_approx === 'number'
-                  ? fmt.filesize_approx
-                  : null;
-            seenQualities.set(q, {
-              formatId: String(fmt.format_id || q),
-              quality: q,
-              type: 'video',
-              ext: 'mp4',
-              filesizeBytes: size,
-              fps: typeof fmt.fps === 'number' ? fmt.fps : undefined,
-              vcodec: fmt.vcodec,
-              acodec: fmt.acodec !== 'none' ? fmt.acodec : 'aac',
-              label: `${q} MP4`,
-            });
-          }
-        }
-      }
+  let detail = '';
+  if (params.timedOut) {
+    detail = `Media inspection timed out after ${Math.round(params.timeoutMs / 1000)}s.${stderrDetail ? ` (${stderrDetail})` : ''}`;
+  } else if (params.outputExceeded) {
+    detail = `yt-dlp metadata output exceeded the ${Math.round(params.maxStdoutBytes / (1024 * 1024))} MB limit.`;
+  } else if (params.errorCode || safeProcessError) {
+    detail = `yt-dlp could not start (${params.errorCode || safeProcessError}).`;
+  } else if (params.signal) {
+    detail = `yt-dlp was terminated by signal (${params.signal}).${stderrDetail ? ` (${stderrDetail})` : ''}`;
+  } else if (/sign in to confirm you.?re not a bot/i.test(sanitizedStderr)) {
+    detail = `YouTube requested bot verification for this server IP (cookies or a non-datacenter IP may be required). ${stderrDetail}`;
+  } else if (/http error 429|too many requests/i.test(sanitizedStderr)) {
+    detail = `Upstream media host rate-limited this server (HTTP 429). ${stderrDetail}`;
+  } else if (params.jsonParseError) {
+    detail = `yt-dlp returned invalid metadata JSON.${stderrDetail ? ` (${stderrDetail})` : ''}`;
+  } else if (stderrDetail) {
+    detail = stderrDetail;
+  } else if (params.exitCode !== null) {
+    detail = `yt-dlp exited with code ${params.exitCode}.`;
+  } else {
+    detail = 'yt-dlp metadata inspection failed.';
+  }
 
-      const orderedQualities: VideoQuality[] = ['360p', '480p', '720p', '1080p', '1440p', '2160p'];
-      const availableVideoFormats: FormatOption[] = [];
-      for (const q of orderedQualities) {
-        const found = seenQualities.get(q);
-        if (found) availableVideoFormats.push(found);
-      }
-      availableVideoFormats.push({
-        formatId: 'best',
-        quality: 'best',
-        type: 'video',
-        ext: 'mp4',
-        filesizeBytes: null,
-        label: 'Best Available MP4',
+  return `Unable to inspect media from ${params.platform}. ${detail}`;
+}
+
+/** Run yt-dlp metadata inspection via spawn with streaming buffers and tree termination on timeout. */
+export async function runYtDlpAnalyzeProcess(
+  executable: string,
+  args: string[],
+  options: { timeoutMs: number; maxStdoutBytes: number }
+): Promise<YtDlpAnalyzeProcessResult> {
+  return new Promise<YtDlpAnalyzeProcessResult>((resolve) => {
+    const child = spawn(executable, args, {
+      shell: false,
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBuf = '';
+    let timedOut = false;
+    let outputExceeded = false;
+    let processError: string | null = null;
+    let errorCode: string | null = null;
+    let settled = false;
+
+    const finish = (exitCode: number | null, signal: NodeJS.Signals | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutHandle);
+      resolve({
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: stderrBuf,
+        exitCode,
+        signal,
+        timedOut,
+        outputExceeded,
+        processError,
+        errorCode,
       });
+    };
 
+    const stopChild = () => {
+      terminateProcessTree(child).catch((err) => {
+        console.error('[yt-dlp] Failed stopping analyze process:', (err as Error).message);
+      });
+    };
+
+    const timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      stopChild();
+    }, options.timeoutMs);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (outputExceeded) return;
+      if (stdoutBytes + chunk.length > options.maxStdoutBytes) {
+        outputExceeded = true;
+        stopChild();
+        return;
+      }
+      stdoutChunks.push(chunk);
+      stdoutBytes += chunk.length;
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrBuf = appendOutputTail(stderrBuf, chunk);
+    });
+
+    child.on('error', (err) => {
+      processError = err.message;
+      errorCode = (err as NodeJS.ErrnoException).code || null;
+      finish(null, null);
+    });
+
+    child.on('close', (code, signal) => {
+      finish(code, signal);
+    });
+  });
+}
+
+export async function analyzeMediaUrl(
+  rawUrl: string,
+  dependencies: AnalyzeMediaDependencies = {}
+): Promise<MediaMetadata> {
+  const assertSafeUrl = dependencies.assertSafeUrl ?? assertSafePublicUrl;
+  const safeUrl = (await assertSafeUrl(rawUrl)).toString();
+  const platform = detectPlatform(safeUrl);
+  const ytdlpBin = dependencies.ytdlpBin === undefined ? ENV.YTDLP_BIN : dependencies.ytdlpBin;
+  console.info('[Media URL] Analyze URL normalized', {
+    inputUrlLength: rawUrl.length,
+    ...getMediaUrlLogFields(safeUrl),
+  });
+
+  if (ytdlpBin) {
+    const args = buildYtDlpAnalyzeArgs(safeUrl, {
+      jsRuntime: dependencies.jsRuntime,
+      cookiesPath: dependencies.cookiesPath,
+    });
+    const urlArgIndex = args.length - 1;
+    const urlArgCount = args.filter((arg) => arg === safeUrl).length;
+    const runAnalyzeProcess = dependencies.runAnalyzeProcess ?? runYtDlpAnalyzeProcess;
+    console.info('[yt-dlp] Analyze process starting', {
+      executable: ytdlpBin,
+      ...getMediaUrlLogFields(safeUrl),
+      argv: redactArgv(args, urlArgIndex),
+      urlArgIndex,
+      urlArgCount,
+      urlArgLength: args[urlArgIndex]?.length ?? null,
+      shell: false,
+      timeoutMs: ANALYZE_TIMEOUT_MS,
+      maxStdoutBytes: MAX_ANALYZE_STDOUT_BYTES,
+    });
+
+    const result = await runAnalyzeProcess(ytdlpBin, args, {
+      timeoutMs: ANALYZE_TIMEOUT_MS,
+      maxStdoutBytes: MAX_ANALYZE_STDOUT_BYTES,
+    });
+
+    const logFailure = (extra: { jsonParseError?: string | null } = {}) => {
+      const stdoutTail = sanitizeProcessOutput(result.stdout, safeUrl);
+      const stderrTail = sanitizeProcessOutput(result.stderr, safeUrl);
+      console.error('[yt-dlp] Analyze process failed', {
+        ...getMediaUrlLogFields(safeUrl),
+        argv: redactArgv(args, urlArgIndex),
+        urlArgIndex,
+        urlArgCount,
+        urlArgLength: args[urlArgIndex]?.length ?? null,
+        shell: false,
+        exitCode: result.exitCode,
+        errorCode: result.errorCode,
+        signal: result.signal,
+        timedOut: result.timedOut,
+        outputExceeded: result.outputExceeded,
+        processError: result.processError
+          ? sanitizeProcessOutput(result.processError, safeUrl)
+          : null,
+        jsonParseError: extra.jsonParseError || null,
+        stdoutBytes: Buffer.byteLength(result.stdout, 'utf8'),
+        stdout: stdoutTail,
+        stderr: stderrTail,
+      });
+    };
+
+    if (
+      result.timedOut ||
+      result.outputExceeded ||
+      result.processError ||
+      result.errorCode ||
+      result.signal ||
+      result.exitCode !== 0
+    ) {
+      logFailure();
+      throw new Error(
+        formatYtDlpAnalyzeError({
+          platform,
+          sourceUrl: safeUrl,
+          exitCode: result.exitCode,
+          signal: result.signal,
+          timedOut: result.timedOut,
+          outputExceeded: result.outputExceeded,
+          timeoutMs: ANALYZE_TIMEOUT_MS,
+          maxStdoutBytes: MAX_ANALYZE_STDOUT_BYTES,
+          stderr: result.stderr,
+          processError: result.processError,
+          errorCode: result.errorCode,
+        })
+      );
+    }
+
+    let info: any;
+    try {
+      info = JSON.parse(result.stdout);
+    } catch (parseErr) {
+      const jsonParseError = (parseErr as Error).message;
+      logFailure({ jsonParseError });
+      throw new Error(
+        formatYtDlpAnalyzeError({
+          platform,
+          sourceUrl: safeUrl,
+          exitCode: result.exitCode,
+          signal: result.signal,
+          timedOut: false,
+          outputExceeded: false,
+          timeoutMs: ANALYZE_TIMEOUT_MS,
+          maxStdoutBytes: MAX_ANALYZE_STDOUT_BYTES,
+          stderr: result.stderr,
+          jsonParseError,
+        })
+      );
+    }
+
+    console.info('[yt-dlp] Analyze process completed', {
+      ...getMediaUrlLogFields(safeUrl),
+      argv: redactArgv(args, urlArgIndex),
+      urlArgIndex,
+      urlArgCount,
+      urlArgLength: args[urlArgIndex]?.length ?? null,
+      shell: false,
+      exitCode: 0,
+      stdoutCharacters: result.stdout.length,
+      stderr: sanitizeProcessOutput(result.stderr, safeUrl),
+    });
+
+    const isPlaylist = info._type === 'playlist' && Array.isArray(info.entries);
+
+    if (isPlaylist) {
+      const entries: PlaylistEntry[] = info.entries.slice(0, 25).map((e: any, idx: number) => ({
+        index: idx + 1,
+        id: String(e.id || idx + 1),
+        title: String(e.title || `Playlist Item ${idx + 1}`),
+        url: e.url?.startsWith('http') ? e.url : safeUrl,
+        durationSeconds: typeof e.duration === 'number' ? e.duration : null,
+        thumbnailUrl: e.thumbnails?.[0]?.url || FALLBACK_THUMB,
+      }));
       return {
         url: safeUrl,
         platform,
-        title: String(info.title || `${platform} Video`),
+        title: String(info.title || `${platform} Playlist`),
         channelName: String(info.uploader || info.channel || `${platform} Creator`),
-        durationSeconds: typeof info.duration === 'number' ? info.duration : null,
-        thumbnailUrl: typeof info.thumbnail === 'string' ? info.thumbnail : FALLBACK_THUMB,
-        isPlaylist: false,
-        availableVideoFormats:
-          availableVideoFormats.length > 1 ? availableVideoFormats : DEFAULT_VIDEO_FORMATS,
+        durationSeconds: null,
+        thumbnailUrl: entries[0]?.thumbnailUrl || FALLBACK_THUMB,
+        isPlaylist: true,
+        playlistTitle: String(info.title || `${platform} Playlist`),
+        playlistCount: info.entries.length,
+        playlistEntries: entries,
+        availableVideoFormats: DEFAULT_VIDEO_FORMATS,
         availableAudioFormats: DEFAULT_AUDIO_FORMATS,
         engineMode: 'yt-dlp',
       };
-    } catch (err) {
-      throw new Error(
-        `Unable to inspect media from ${platform}. Ensure the URL points to public, non-DRM media. (${(err as Error).message.slice(0, 120)})`
-      );
     }
+
+    // Extract genuinely available qualities from yt-dlp formats list
+    const seenQualities = new Map<VideoQuality, FormatOption>();
+    const formatsList: any[] = Array.isArray(info.formats) ? info.formats : [];
+    for (const fmt of formatsList) {
+      if (typeof fmt.height === 'number' && fmt.vcodec && fmt.vcodec !== 'none') {
+        const q = mapHeightToQuality(fmt.height);
+        if (q && !seenQualities.has(q)) {
+          const size =
+            typeof fmt.filesize === 'number'
+              ? fmt.filesize
+              : typeof fmt.filesize_approx === 'number'
+                ? fmt.filesize_approx
+                : null;
+          seenQualities.set(q, {
+            formatId: String(fmt.format_id || q),
+            quality: q,
+            type: 'video',
+            ext: 'mp4',
+            filesizeBytes: size,
+            fps: typeof fmt.fps === 'number' ? fmt.fps : undefined,
+            vcodec: fmt.vcodec,
+            acodec: fmt.acodec !== 'none' ? fmt.acodec : 'aac',
+            label: `${q} MP4`,
+          });
+        }
+      }
+    }
+
+    const orderedQualities: VideoQuality[] = ['360p', '480p', '720p', '1080p', '1440p', '2160p'];
+    const availableVideoFormats: FormatOption[] = [];
+    for (const q of orderedQualities) {
+      const found = seenQualities.get(q);
+      if (found) availableVideoFormats.push(found);
+    }
+    availableVideoFormats.push({
+      formatId: 'best',
+      quality: 'best',
+      type: 'video',
+      ext: 'mp4',
+      filesizeBytes: null,
+      label: 'Best Available MP4',
+    });
+
+    return {
+      url: safeUrl,
+      platform,
+      title: String(info.title || `${platform} Video`),
+      channelName: String(info.uploader || info.channel || `${platform} Creator`),
+      durationSeconds: typeof info.duration === 'number' ? info.duration : null,
+      thumbnailUrl: typeof info.thumbnail === 'string' ? info.thumbnail : FALLBACK_THUMB,
+      isPlaylist: false,
+      availableVideoFormats:
+        availableVideoFormats.length > 1 ? availableVideoFormats : DEFAULT_VIDEO_FORMATS,
+      availableAudioFormats: DEFAULT_AUDIO_FORMATS,
+      engineMode: 'yt-dlp',
+    };
   }
 
   // Container mode without yt-dlp binary: fetch genuine public oEmbed metadata where reachable
@@ -530,59 +904,32 @@ export async function executeMediaExtraction(
   }
 
   if (ENV.YTDLP_BIN) {
-    const heightMap: Record<string, string> = {
-      '360p': '360',
-      '480p': '480',
-      '720p': '720',
-      '1080p': '1080',
-      '1440p': '1440',
-      '2160p': '2160',
-    };
-    const args: string[] = [
-      '--newline',
-      '--no-playlist',
-      '--max-filesize',
-      `${ENV.MAX_FILE_SIZE_MB}M`,
-      '--print',
-      'after_move:filepath',
-      '--progress',
-    ];
-    if (ENV.FFMPEG_BIN) {
-      args.push('--ffmpeg-location', ENV.FFMPEG_BIN);
-    }
-    if (params.format === 'mp3') {
-      const bitrate = (params.quality as AudioQuality).replace('kbps', '') || '192';
-      args.push(
-        '-x',
-        '--audio-format',
-        'mp3',
-        '--audio-quality',
-        `${bitrate}K`,
-        '-o',
-        outputTemplate
-      );
-    } else {
-      const h = heightMap[params.quality];
-      const formatSelector = h
-        ? `bestvideo[height<=${h}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${h}][ext=mp4]`
-        : 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]';
-      args.push('-f', formatSelector, '--merge-output-format', 'mp4', '-o', outputTemplate);
-    }
-    args.push(params.url);
+    const args = buildYtDlpExtractArgs({
+      url: params.url,
+      format: params.format,
+      quality: params.quality,
+      outputTemplate,
+    });
+    const urlArgIndex = args.length - 1;
+    const urlArgCount = args.filter((arg) => arg === params.url).length;
 
-    if (ENV.NODE_ENV !== 'production') {
-      console.info('[yt-dlp] Starting extraction', {
-        jobId: params.jobId,
-        executable: ENV.YTDLP_BIN,
-        ffmpegLocation: ENV.FFMPEG_BIN,
-        format: params.format,
-        quality: params.quality,
-        outputTemplate,
-        mergeOutputFormat: params.format === 'mp4' ? 'mp4' : null,
-        maxFileSizeMb: ENV.MAX_FILE_SIZE_MB,
-        timeoutMs: ENV.JOB_TIMEOUT_MS,
-      });
-    }
+    console.info('[yt-dlp] Starting extraction', {
+      jobId: params.jobId,
+      executable: ENV.YTDLP_BIN,
+      ffmpegLocation: ENV.FFMPEG_BIN,
+      format: params.format,
+      quality: params.quality,
+      outputTemplate,
+      mergeOutputFormat: params.format === 'mp4' ? 'mp4' : null,
+      maxFileSizeMb: ENV.MAX_FILE_SIZE_MB,
+      timeoutMs: ENV.JOB_TIMEOUT_MS,
+      ...getMediaUrlLogFields(params.url),
+      argv: redactArgv(args, urlArgIndex),
+      urlArgIndex,
+      urlArgCount,
+      urlArgLength: args[urlArgIndex]?.length ?? null,
+      shell: false,
+    });
 
     let stdoutBuf = '';
     let stderrBuf = '';
@@ -652,6 +999,8 @@ export async function executeMediaExtraction(
           quality: params.quality,
           outputDirectory: jobDir,
           expectedOutputPath: targetFilePath,
+          args,
+          urlArgIndex,
           exitCode,
           signal,
           timedOut,
@@ -769,19 +1118,23 @@ export async function executeMediaExtraction(
       expectedCandidate ||
       (candidates.length === 1 ? candidates[0] : null);
 
-    if (ENV.NODE_ENV !== 'production') {
-      console.info('[yt-dlp] Process completed', {
-        jobId: params.jobId,
-        exitCode: 0,
-        signal: null,
-        ffmpegLocation: ENV.FFMPEG_BIN,
-        outputFiles,
-        finalCandidates: candidates.map((candidate) => path.basename(candidate)),
-        printedFinalPath: printedPath ? path.basename(printedPath) : null,
-        stdout: sanitizeProcessOutput(stdoutBuf, params.url),
-        stderr: sanitizeProcessOutput(stderrBuf, params.url),
-      });
-    }
+    console.info('[yt-dlp] Process completed', {
+      jobId: params.jobId,
+      exitCode: 0,
+      signal: null,
+      ffmpegLocation: ENV.FFMPEG_BIN,
+      ...getMediaUrlLogFields(params.url),
+      argv: redactArgv(args, urlArgIndex),
+      urlArgIndex,
+      urlArgCount,
+      urlArgLength: args[urlArgIndex]?.length ?? null,
+      shell: false,
+      outputFiles,
+      finalCandidates: candidates.map((candidate) => path.basename(candidate)),
+      printedFinalPath: printedPath ? path.basename(printedPath) : null,
+      stdout: sanitizeProcessOutput(stdoutBuf, params.url),
+      stderr: sanitizeProcessOutput(stderrBuf, params.url),
+    });
 
     if (!finalFilePath) {
       const diagnostics = logYtDlpFailure({
@@ -793,6 +1146,8 @@ export async function executeMediaExtraction(
         quality: params.quality,
         outputDirectory: jobDir,
         expectedOutputPath: targetFilePath,
+        args,
+        urlArgIndex,
         exitCode: 0,
         signal: null,
         timedOut: false,

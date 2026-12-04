@@ -9,6 +9,7 @@ import { getCapabilities } from '../jobs/queueAdapter';
 import type { AuthenticatedRequest } from '../middleware/auth';
 import { repo, type StoredJob } from '../services/repository';
 import { assertSafePublicUrl } from '../utils/ssrf';
+import { getMediaUrlLogFields } from '../utils/mediaUrlDiagnostics';
 import { MAX_DOWNLOAD_TITLE_LENGTH, MAX_DOWNLOAD_URL_LENGTH, qualityRank } from '../../shared/downloaderLogic';
 import type {
   DownloadJobDTO,
@@ -75,6 +76,12 @@ export function createDownloadStartHandler(
   dependencies: DownloadStartDependencies = productionDependencies
 ) {
   return async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
+    console.info('[Media URL] Download start request received', {
+      ...getMediaUrlLogFields(rawUrl),
+      trimmedUrlLength: rawUrl.trim().length,
+    });
+
     const parsed = startSchema.safeParse(req.body);
     if (!parsed.success) {
       const issue = parsed.error.issues[0];

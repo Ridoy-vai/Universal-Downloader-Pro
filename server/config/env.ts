@@ -157,6 +157,7 @@ export const ENV = {
   TEMP_DOWNLOAD_CLEANUP_INTERVAL_MS: temporaryDownloadCleanupMinutes * 60 * 1000,
   DATA_DIR: path.resolve(process.cwd(), '.data'),
   YTDLP_BIN: ytdlpResolution.executablePath,
+  YTDLP_COOKIES_PATH: process.env.YTDLP_COOKIES_PATH?.trim() || '',
   FFMPEG_BIN: ffmpegResolution.executablePath,
   FFPROBE_BIN: ffprobeResolution.executablePath,
 };
