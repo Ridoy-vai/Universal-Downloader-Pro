@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 
 export type MediaBinaryName = 'yt-dlp' | 'ffmpeg' | 'ffprobe';
@@ -6,6 +7,12 @@ export type MediaBinaryName = 'yt-dlp' | 'ffmpeg' | 'ffprobe';
 export interface BinaryResolution {
   executablePath: string | null;
   version: string | null;
+  configured: boolean;
+  error: string | null;
+}
+
+export interface CookiesResolution {
+  cookiesPath: string | null;
   configured: boolean;
   error: string | null;
 }
@@ -88,4 +95,79 @@ export function resolveFfprobeBinary(
   }
 
   return resolveBinary(undefined, 'ffprobe', platform, probe);
+}
+
+/** Validate an optional yt-dlp cookies file path without exposing paths or file contents. */
+export function resolveYtDlpCookies(configuredPath: string | undefined): CookiesResolution {
+  const trimmed = configuredPath?.trim() || '';
+  if (!trimmed) {
+    return { cookiesPath: null, configured: false, error: null };
+  }
+
+  const resolvedPath = path.resolve(trimmed);
+  try {
+    const stat = fs.statSync(resolvedPath);
+    if (!stat.isFile()) {
+      return {
+        cookiesPath: null,
+        configured: true,
+        error: 'Configured yt-dlp cookies path is not a regular file.',
+      };
+    }
+    fs.accessSync(resolvedPath, fs.constants.R_OK);
+    if (stat.size <= 0) {
+      return {
+        cookiesPath: null,
+        configured: true,
+        error: 'Configured yt-dlp cookies file is empty.',
+      };
+    }
+
+    const fd = fs.openSync(resolvedPath, 'r');
+    try {
+      const sample = Buffer.alloc(Math.min(stat.size, 4096));
+      const bytesRead = fs.readSync(fd, sample, 0, sample.length, 0);
+      const preview = sample.subarray(0, bytesRead).toString('utf8');
+      if (!preview.trim()) {
+        return {
+          cookiesPath: null,
+          configured: true,
+          error: 'Configured yt-dlp cookies file is empty.',
+        };
+      }
+      if (preview.includes('\u0000')) {
+        return {
+          cookiesPath: null,
+          configured: true,
+          error: 'Configured yt-dlp cookies file is not valid text.',
+        };
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    return { cookiesPath: resolvedPath, configured: true, error: null };
+  } catch (err) {
+    const code =
+      err instanceof Error && 'code' in err ? String((err as NodeJS.ErrnoException).code) : '';
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return {
+        cookiesPath: null,
+        configured: true,
+        error: 'Configured yt-dlp cookies file does not exist.',
+      };
+    }
+    if (code === 'EACCES' || code === 'EPERM') {
+      return {
+        cookiesPath: null,
+        configured: true,
+        error: 'Configured yt-dlp cookies file is not readable.',
+      };
+    }
+    return {
+      cookiesPath: null,
+      configured: true,
+      error: 'Configured yt-dlp cookies file could not be accessed.',
+    };
+  }
 }

@@ -11,6 +11,7 @@ import {
   getDirectorySizeBytes,
   resolveNodeJsRuntimeArg,
   runYtDlpAnalyzeProcess,
+  sanitizeProcessOutput,
 } from './extractor';
 
 test('Render Free storage accounting includes nested files in the job directory', (t) => {
@@ -183,4 +184,127 @@ test('formatYtDlpAnalyzeError distinguishes timeouts, rate limits, and invalid J
     jsonParseError: 'Unexpected end of JSON input',
   });
   assert.match(jsonMsg, /invalid metadata JSON/i);
+});
+
+test('cookie argument handling passes --cookies only for valid readable files and never uses --cookies-from-browser', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ud-extractor-cookies-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const validCookies = path.join(dir, 'cookies.txt');
+  fs.writeFileSync(
+    validCookies,
+    '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\tsuper-secret\n'
+  );
+
+  const url = 'https://www.youtube.com/watch?v=CerqkReUHdg';
+  const analyzeWithCookies = buildYtDlpAnalyzeArgs(url, {
+    jsRuntime: null,
+    cookiesPath: validCookies,
+  });
+  const extractWithCookies = buildYtDlpExtractArgs(
+    {
+      url,
+      format: 'mp4',
+      quality: '480p',
+      outputTemplate: '/tmp/job/out.%(ext)s',
+      ffmpegBin: '/usr/bin/ffmpeg',
+    },
+    { jsRuntime: null, cookiesPath: validCookies }
+  );
+
+  assert.equal(analyzeWithCookies[analyzeWithCookies.indexOf('--cookies') + 1], path.resolve(validCookies));
+  assert.equal(extractWithCookies[extractWithCookies.indexOf('--cookies') + 1], path.resolve(validCookies));
+  assert.equal(analyzeWithCookies.includes('--cookies-from-browser'), false);
+  assert.equal(extractWithCookies.includes('--cookies-from-browser'), false);
+
+  const missingCookies = path.join(dir, 'nonexistent-cookies.txt');
+  const analyzeMissing = buildYtDlpAnalyzeArgs(url, {
+    jsRuntime: null,
+    cookiesPath: missingCookies,
+  });
+  const extractMissing = buildYtDlpExtractArgs(
+    {
+      url,
+      format: 'mp4',
+      quality: '480p',
+      outputTemplate: '/tmp/job/out.%(ext)s',
+      ffmpegBin: '/usr/bin/ffmpeg',
+    },
+    { jsRuntime: null, cookiesPath: missingCookies }
+  );
+
+  assert.equal(analyzeMissing.includes('--cookies'), false);
+  assert.equal(extractMissing.includes('--cookies'), false);
+});
+
+test('analyzeMediaUrl warns cleanly on missing cookies file, omits --cookies, and redacts paths and cookie secrets', async (t) => {
+  const warnings: unknown[][] = [];
+  t.mock.method(console, 'info', () => undefined);
+  t.mock.method(console, 'error', () => undefined);
+  t.mock.method(console, 'warn', (...args: unknown[]) => {
+    warnings.push(args);
+  });
+
+  const missingCookiesPath = '/etc/secrets/missing-youtube-cookies.txt';
+  let capturedArgs: string[] = [];
+  const testUrl = 'https://youtu.be/CerqkReUHdg?si=w-_hB_X7ywugkFFC';
+
+  await assert.rejects(
+    analyzeMediaUrl(testUrl, {
+      ytdlpBin: '.render-tools/yt-dlp',
+      assertSafeUrl: async (u) => new URL(u),
+      jsRuntime: null,
+      cookiesPath: missingCookiesPath,
+      runAnalyzeProcess: async (_exec, args) => {
+        capturedArgs = args;
+        return {
+          stdout: '',
+          stderr: `ERROR: [youtube] CerqkReUHdg: Sign in to confirm you're not a bot. Failed reading ${missingCookiesPath} Cookie: SAPISID=secret123`,
+          exitCode: 1,
+          signal: null,
+          timedOut: false,
+          outputExceeded: false,
+          processError: null,
+          errorCode: null,
+        };
+      },
+    }),
+    (err: Error) => {
+      assert.match(err.message, /bot verification/i);
+      assert.match(err.message, /Configured yt-dlp cookies file does not exist\./);
+      assert.equal(err.message.includes('missing-youtube-cookies.txt'), false);
+      assert.equal(err.message.includes('secret123'), false);
+      return true;
+    }
+  );
+
+  assert.equal(capturedArgs.includes('--cookies'), false);
+  assert.equal(warnings.length, 1);
+  assert.equal(JSON.stringify(warnings).includes('missing-youtube-cookies.txt'), false);
+});
+
+test('sanitizeProcessOutput redacts cookie paths, cookie tokens, and Netscape cookie rows', () => {
+  const secretPath = '/etc/secrets/prod-cookies.txt';
+  const rawOutput = [
+    `Opening cookies file ${secretPath}`,
+    'Cookie: SAPISID=abc123; __Secure-3PSID=xyz789; LOGIN_INFO=loginsecret',
+    'SAPISID=standalone_secret',
+    '.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\tsuper_secret_cookie_value',
+    'https://youtu.be/CerqkReUHdg?si=secret-query',
+  ].join('\n');
+
+  const scrubbed = sanitizeProcessOutput(
+    rawOutput,
+    'https://youtu.be/CerqkReUHdg?si=secret-query',
+    [secretPath]
+  );
+
+  assert.equal(scrubbed.includes(secretPath), false);
+  assert.equal(scrubbed.includes('abc123'), false);
+  assert.equal(scrubbed.includes('xyz789'), false);
+  assert.equal(scrubbed.includes('loginsecret'), false);
+  assert.equal(scrubbed.includes('standalone_secret'), false);
+  assert.equal(scrubbed.includes('super_secret_cookie_value'), false);
+  assert.equal(scrubbed.includes('secret-query'), false);
+  assert.match(scrubbed, /\[COOKIES PATH REDACTED\]/);
+  assert.match(scrubbed, /\[NETSCAPE COOKIE ROW REDACTED\]/);
 });

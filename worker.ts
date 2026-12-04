@@ -17,9 +17,13 @@ async function startWorker() {
   console.info(
     `[Runtime] OS=${RUNTIME_TOOL_STATUS.platform} Node=${RUNTIME_TOOL_STATUS.nodeVersion} ` +
       `yt-dlp=${RUNTIME_TOOL_STATUS.ytDlp.version || 'unavailable'} ` +
+      `yt-dlp-cookies=${RUNTIME_TOOL_STATUS.ytDlpCookies.available ? 'configured' : RUNTIME_TOOL_STATUS.ytDlpCookies.configured ? 'invalid' : 'none'} ` +
       `FFmpeg=${RUNTIME_TOOL_STATUS.ffmpeg.version || 'unavailable'} ` +
       `FFprobe=${RUNTIME_TOOL_STATUS.ffprobe.version || 'unavailable'}`
   );
+  if (RUNTIME_TOOL_STATUS.ytDlpCookies.configured && RUNTIME_TOOL_STATUS.ytDlpCookies.error) {
+    console.warn('[yt-dlp] Cookies configuration invalid at startup:', RUNTIME_TOOL_STATUS.ytDlpCookies.error);
+  }
   console.info(
     `[Storage] Temporary directory=${ENV.DOWNLOADS_DIR} writable=${downloadQueue.getStorageWritable()}`
   );

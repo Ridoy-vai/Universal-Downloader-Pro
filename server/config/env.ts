@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Request } from 'express';
 import type { DeploymentMode } from '../../shared/types';
-import { resolveBinary, resolveFfprobeBinary } from './binaries';
+import { resolveBinary, resolveFfprobeBinary, resolveYtDlpCookies } from './binaries';
 import {
   clampRenderFreeResourceLimits,
   RENDER_FREE_LIMITS,
@@ -42,6 +42,7 @@ const ffprobeResolution = resolveFfprobeBinary(
   ffmpegResolution.executablePath,
   process.platform
 );
+const ytdlpCookiesResolution = resolveYtDlpCookies(process.env.YTDLP_COOKIES_PATH);
 
 export const RUNTIME_TOOL_STATUS = {
   platform: process.platform,
@@ -51,6 +52,11 @@ export const RUNTIME_TOOL_STATUS = {
     version: ytdlpResolution.version,
     configured: ytdlpResolution.configured,
     error: ytdlpResolution.error,
+  },
+  ytDlpCookies: {
+    configured: ytdlpCookiesResolution.configured,
+    available: Boolean(ytdlpCookiesResolution.cookiesPath),
+    error: ytdlpCookiesResolution.error,
   },
   ffmpeg: {
     available: Boolean(ffmpegResolution.executablePath),

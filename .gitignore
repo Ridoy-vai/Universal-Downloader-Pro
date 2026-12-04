@@ -7,3 +7,5 @@ coverage/
 .env*
 /server/downloads/
 /.render-tools/
+cookies.txt
+*.cookies.txt

@@ -207,10 +207,17 @@ export interface RuntimeExecutableStatus {
   error: string | null;
 }
 
+export interface RuntimeCookiesStatus {
+  configured: boolean;
+  available: boolean;
+  error: string | null;
+}
+
 export interface RuntimeToolStatus {
   platform: string;
   nodeVersion: string;
   ytDlp: RuntimeExecutableStatus;
+  ytDlpCookies?: RuntimeCookiesStatus;
   ffmpeg: RuntimeExecutableStatus;
   ffprobe: RuntimeExecutableStatus;
 }

@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveYtDlpCookies, type CookiesResolution } from '../config/binaries';
 import { RENDER_FREE_LIMITS, resolveEngineMode } from '../config/capabilities';
 import { ENV } from '../config/env';
 import { assertSafePublicUrl, resolveSafeDownloadPath } from '../utils/ssrf';
@@ -65,26 +66,47 @@ export function resolveNodeJsRuntimeArg(execPath: string = process.execPath): st
   return null;
 }
 
-function appendSharedYtDlpArgs(args: string[], options: YtDlpArgOptions = {}): void {
+function getConfiguredCookiesResolution(
+  cookiesPathOverride?: string | null
+): CookiesResolution {
+  if (cookiesPathOverride === null) {
+    return { cookiesPath: null, configured: false, error: null };
+  }
+  const raw = cookiesPathOverride === undefined ? ENV.YTDLP_COOKIES_PATH : cookiesPathOverride;
+  return resolveYtDlpCookies(raw);
+}
+
+function getSensitiveCookiesPaths(cookiesPathOverride?: string | null): string[] {
+  if (cookiesPathOverride === null) return [];
+  const raw = (cookiesPathOverride === undefined ? ENV.YTDLP_COOKIES_PATH : cookiesPathOverride).trim();
+  if (!raw) return [];
+  const resolved = path.resolve(raw);
+  return resolved === raw ? [raw] : [raw, resolved];
+}
+
+function appendSharedYtDlpArgs(
+  args: string[],
+  options: YtDlpArgOptions = {},
+  cookiesResolution: CookiesResolution = getConfiguredCookiesResolution(options.cookiesPath)
+): void {
   const jsRuntime =
     options.jsRuntime === undefined ? resolveNodeJsRuntimeArg() : options.jsRuntime;
   if (jsRuntime) {
     args.push('--js-runtimes', jsRuntime);
   }
-  const cookiesPath =
-    options.cookiesPath === undefined ? ENV.YTDLP_COOKIES_PATH : options.cookiesPath;
-  if (cookiesPath && fs.existsSync(cookiesPath)) {
-    args.push('--cookies', cookiesPath);
+  if (cookiesResolution.cookiesPath) {
+    args.push('--cookies', cookiesResolution.cookiesPath);
   }
 }
 
 /** Build the spawn argument array for yt-dlp metadata inspection without shell interpolation. */
 export function buildYtDlpAnalyzeArgs(
   url: string,
-  options: YtDlpArgOptions = {}
+  options: YtDlpArgOptions = {},
+  cookiesResolution?: CookiesResolution
 ): string[] {
   const args = ['--dump-single-json', '--no-warnings', '--flat-playlist'];
-  appendSharedYtDlpArgs(args, options);
+  appendSharedYtDlpArgs(args, options, cookiesResolution);
   args.push('--', url);
   return args;
 }
@@ -99,7 +121,8 @@ export function buildYtDlpExtractArgs(
     ffmpegBin?: string | null;
     maxFileSizeMb?: number;
   },
-  options: YtDlpArgOptions = {}
+  options: YtDlpArgOptions = {},
+  cookiesResolution?: CookiesResolution
 ): string[] {
   const heightMap: Record<string, string> = {
     '360p': '360',
@@ -122,7 +145,7 @@ export function buildYtDlpExtractArgs(
   if (ffmpegBin) {
     args.push('--ffmpeg-location', ffmpegBin);
   }
-  appendSharedYtDlpArgs(args, options);
+  appendSharedYtDlpArgs(args, options, cookiesResolution);
   if (params.format === 'mp3') {
     const bitrate = (params.quality as AudioQuality).replace('kbps', '') || '192';
     args.push(
@@ -152,21 +175,34 @@ function appendOutputTail(current: string, chunk: Buffer): string {
     : updated;
 }
 
-function sanitizeProcessOutput(value: string, sourceUrl: string): string {
+export function sanitizeProcessOutput(
+  value: string,
+  sourceUrl: string,
+  sensitivePaths: readonly string[] = getSensitiveCookiesPaths()
+): string {
   const tail =
     value.length > MAX_PROCESS_OUTPUT_CHARS * 2
       ? value.slice(-MAX_PROCESS_OUTPUT_CHARS * 2)
       : value;
-  return tail
-    .replaceAll(sourceUrl, '[media URL redacted]')
+  let scrubbed = tail.replaceAll(sourceUrl, '[media URL redacted]');
+  for (const sensitivePath of sensitivePaths) {
+    if (sensitivePath) {
+      scrubbed = scrubbed.replaceAll(sensitivePath, '[COOKIES PATH REDACTED]');
+    }
+  }
+  return scrubbed
     .replace(/https?:\/\/[^\s"'<>]+/gi, '[URL redacted]')
     .replace(
       /\b(authorization|proxy-authorization|cookie|set-cookie)\b\s*[:=]\s*[^\r\n]*/gi,
       '$1=[REDACTED]'
     )
     .replace(
-      /\b(token|password|secret|api[_-]?key)\b\s*[:=]\s*[^\s,;]+/gi,
+      /\b(token|password|secret|api[_-]?key|SAPISID|HSID|SSID|APISID|SID|LOGIN_INFO|VISITOR_INFO1_LIVE|SOCS|PREF|__Secure-[A-Za-z0-9_-]+)\b\s*[:=]\s*[^\s,;]+/gi,
       '$1=[REDACTED]'
+    )
+    .replace(
+      /^[^\s\t#]+\t(?:TRUE|FALSE)\t[^\t\r\n]+\t(?:TRUE|FALSE)\t\d+\t[^\t\r\n]+\t[^\r\n]+$/gim,
+      '[NETSCAPE COOKIE ROW REDACTED]'
     )
     .slice(-MAX_PROCESS_OUTPUT_CHARS);
 }
@@ -498,12 +534,21 @@ export function formatYtDlpAnalyzeError(params: {
   processError?: string | null;
   errorCode?: string | null;
   jsonParseError?: string | null;
+  cookiesError?: string | null;
+  sensitivePaths?: readonly string[];
 }): string {
-  const sanitizedStderr = sanitizeProcessOutput(params.stderr, params.sourceUrl);
+  const sanitizedStderr = sanitizeProcessOutput(
+    params.stderr,
+    params.sourceUrl,
+    params.sensitivePaths
+  );
   const stderrDetail = extractPrimaryErrorText(sanitizedStderr);
   const safeProcessError = params.processError
-    ? clipDiagnosticText(sanitizeProcessOutput(params.processError, params.sourceUrl))
+    ? clipDiagnosticText(
+        sanitizeProcessOutput(params.processError, params.sourceUrl, params.sensitivePaths)
+      )
     : '';
+  const cookieNotice = params.cookiesError ? ` ${params.cookiesError}` : '';
 
   let detail = '';
   if (params.timedOut) {
@@ -515,17 +560,17 @@ export function formatYtDlpAnalyzeError(params: {
   } else if (params.signal) {
     detail = `yt-dlp was terminated by signal (${params.signal}).${stderrDetail ? ` (${stderrDetail})` : ''}`;
   } else if (/sign in to confirm you.?re not a bot/i.test(sanitizedStderr)) {
-    detail = `YouTube requested bot verification for this server IP (cookies or a non-datacenter IP may be required). ${stderrDetail}`;
+    detail = `YouTube requested bot verification for this server IP (cookies or a non-datacenter IP may be required). ${stderrDetail}${cookieNotice}`;
   } else if (/http error 429|too many requests/i.test(sanitizedStderr)) {
     detail = `Upstream media host rate-limited this server (HTTP 429). ${stderrDetail}`;
   } else if (params.jsonParseError) {
     detail = `yt-dlp returned invalid metadata JSON.${stderrDetail ? ` (${stderrDetail})` : ''}`;
   } else if (stderrDetail) {
-    detail = stderrDetail;
+    detail = `${stderrDetail}${cookieNotice}`;
   } else if (params.exitCode !== null) {
-    detail = `yt-dlp exited with code ${params.exitCode}.`;
+    detail = `yt-dlp exited with code ${params.exitCode}.${cookieNotice}`;
   } else {
-    detail = 'yt-dlp metadata inspection failed.';
+    detail = `yt-dlp metadata inspection failed.${cookieNotice}`;
   }
 
   return `Unable to inspect media from ${params.platform}. ${detail}`;
@@ -622,15 +667,29 @@ export async function analyzeMediaUrl(
   });
 
   if (ytdlpBin) {
-    const args = buildYtDlpAnalyzeArgs(safeUrl, {
-      jsRuntime: dependencies.jsRuntime,
-      cookiesPath: dependencies.cookiesPath,
-    });
+    const cookiesResolution = getConfiguredCookiesResolution(dependencies.cookiesPath);
+    const sensitivePaths = getSensitiveCookiesPaths(dependencies.cookiesPath);
+    if (cookiesResolution.configured && cookiesResolution.error) {
+      console.warn('[yt-dlp] Cookies file validation failed; continuing without cookies.', {
+        cookiesConfigured: true,
+        error: cookiesResolution.error,
+      });
+    }
+    const args = buildYtDlpAnalyzeArgs(
+      safeUrl,
+      {
+        jsRuntime: dependencies.jsRuntime,
+        cookiesPath: dependencies.cookiesPath,
+      },
+      cookiesResolution
+    );
     const urlArgIndex = args.length - 1;
     const urlArgCount = args.filter((arg) => arg === safeUrl).length;
     const runAnalyzeProcess = dependencies.runAnalyzeProcess ?? runYtDlpAnalyzeProcess;
     console.info('[yt-dlp] Analyze process starting', {
       executable: ytdlpBin,
+      cookiesConfigured: cookiesResolution.configured,
+      cookiesActive: Boolean(cookiesResolution.cookiesPath),
       ...getMediaUrlLogFields(safeUrl),
       argv: redactArgv(args, urlArgIndex),
       urlArgIndex,
@@ -647,10 +706,13 @@ export async function analyzeMediaUrl(
     });
 
     const logFailure = (extra: { jsonParseError?: string | null } = {}) => {
-      const stdoutTail = sanitizeProcessOutput(result.stdout, safeUrl);
-      const stderrTail = sanitizeProcessOutput(result.stderr, safeUrl);
+      const stdoutTail = sanitizeProcessOutput(result.stdout, safeUrl, sensitivePaths);
+      const stderrTail = sanitizeProcessOutput(result.stderr, safeUrl, sensitivePaths);
       console.error('[yt-dlp] Analyze process failed', {
         ...getMediaUrlLogFields(safeUrl),
+        cookiesConfigured: cookiesResolution.configured,
+        cookiesActive: Boolean(cookiesResolution.cookiesPath),
+        cookiesError: cookiesResolution.error,
         argv: redactArgv(args, urlArgIndex),
         urlArgIndex,
         urlArgCount,
@@ -662,7 +724,7 @@ export async function analyzeMediaUrl(
         timedOut: result.timedOut,
         outputExceeded: result.outputExceeded,
         processError: result.processError
-          ? sanitizeProcessOutput(result.processError, safeUrl)
+          ? sanitizeProcessOutput(result.processError, safeUrl, sensitivePaths)
           : null,
         jsonParseError: extra.jsonParseError || null,
         stdoutBytes: Buffer.byteLength(result.stdout, 'utf8'),
@@ -693,6 +755,8 @@ export async function analyzeMediaUrl(
           stderr: result.stderr,
           processError: result.processError,
           errorCode: result.errorCode,
+          cookiesError: cookiesResolution.error,
+          sensitivePaths,
         })
       );
     }
@@ -715,6 +779,8 @@ export async function analyzeMediaUrl(
           maxStdoutBytes: MAX_ANALYZE_STDOUT_BYTES,
           stderr: result.stderr,
           jsonParseError,
+          cookiesError: cookiesResolution.error,
+          sensitivePaths,
         })
       );
     }
@@ -728,7 +794,7 @@ export async function analyzeMediaUrl(
       shell: false,
       exitCode: 0,
       stdoutCharacters: result.stdout.length,
-      stderr: sanitizeProcessOutput(result.stderr, safeUrl),
+      stderr: sanitizeProcessOutput(result.stderr, safeUrl, sensitivePaths),
     });
 
     const isPlaylist = info._type === 'playlist' && Array.isArray(info.entries);
@@ -904,12 +970,24 @@ export async function executeMediaExtraction(
   }
 
   if (ENV.YTDLP_BIN) {
-    const args = buildYtDlpExtractArgs({
-      url: params.url,
-      format: params.format,
-      quality: params.quality,
-      outputTemplate,
-    });
+    const cookiesResolution = getConfiguredCookiesResolution();
+    if (cookiesResolution.configured && cookiesResolution.error) {
+      console.warn('[yt-dlp] Cookies file validation failed; continuing without cookies.', {
+        jobId: params.jobId,
+        cookiesConfigured: true,
+        error: cookiesResolution.error,
+      });
+    }
+    const args = buildYtDlpExtractArgs(
+      {
+        url: params.url,
+        format: params.format,
+        quality: params.quality,
+        outputTemplate,
+      },
+      {},
+      cookiesResolution
+    );
     const urlArgIndex = args.length - 1;
     const urlArgCount = args.filter((arg) => arg === params.url).length;
 
@@ -917,6 +995,8 @@ export async function executeMediaExtraction(
       jobId: params.jobId,
       executable: ENV.YTDLP_BIN,
       ffmpegLocation: ENV.FFMPEG_BIN,
+      cookiesConfigured: cookiesResolution.configured,
+      cookiesActive: Boolean(cookiesResolution.cookiesPath),
       format: params.format,
       quality: params.quality,
       outputTemplate,

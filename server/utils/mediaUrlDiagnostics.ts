@@ -48,15 +48,21 @@ export function getMediaUrlLogFields(rawUrl: string): {
 }
 
 export function redactArgv(argv: readonly string[], urlArgIndex: number): string[] {
-  let redactNextCookiesPath = false;
+  let redactNextCookieArg = false;
   return argv.map((arg, index) => {
-    if (redactNextCookiesPath) {
-      redactNextCookiesPath = false;
+    if (redactNextCookieArg) {
+      redactNextCookieArg = false;
       return '[COOKIES PATH REDACTED]';
     }
-    if (arg === '--cookies') {
-      redactNextCookiesPath = true;
+    if (arg === '--cookies' || arg === '--cookies-from-browser') {
+      redactNextCookieArg = true;
       return arg;
+    }
+    if (arg.startsWith('--cookies=')) {
+      return '--cookies=[COOKIES PATH REDACTED]';
+    }
+    if (arg.startsWith('--cookies-from-browser=')) {
+      return '--cookies-from-browser=[COOKIES SOURCE REDACTED]';
     }
     return index === urlArgIndex ? redactMediaUrl(arg) : arg;
   });
