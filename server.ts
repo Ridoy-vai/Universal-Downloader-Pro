@@ -7,9 +7,13 @@ import express from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import { createServer as createViteServer } from 'vite';
-import { ENV } from './server/config/env';
+import { ENV, RUNTIME_TOOL_STATUS } from './server/config/env';
 import { downloadQueue } from './server/jobs/downloadQueue';
-import { getCapabilities, initQueueAdapter } from './server/jobs/queueAdapter';
+import {
+  closeQueueAdapter,
+  getCapabilities,
+  initQueueAdapter,
+} from './server/jobs/queueAdapter';
 import { resolveActor, verifyCsrfHeader } from './server/middleware/auth';
 import adminRoutes from './server/routes/admin';
 import adsRoutes from './server/routes/ads';
@@ -27,7 +31,7 @@ async function bootstrapServer() {
     );
   }
   await initQueueAdapter();
-  downloadQueue.startCleanupLoop();
+  await downloadQueue.startCleanupLoop();
   downloadQueue.startEmbeddedWorkerIfNeeded();
 
   const app = express();
@@ -92,7 +96,10 @@ async function bootstrapServer() {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json(getCapabilities());
+    res.json({
+      ...getCapabilities(),
+      tempStorageWritable: downloadQueue.getStorageWritable(),
+    });
   });
 
   app.use('/api', verifyCsrfHeader, resolveActor);
@@ -139,12 +146,48 @@ async function bootstrapServer() {
     });
   }
 
-  app.listen(ENV.PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(ENV.PORT, '0.0.0.0', () => {
     const caps = getCapabilities();
     console.log(
       `[Universal Downloader Pro] Listening on http://0.0.0.0:${ENV.PORT} (Mode: ${caps.deploymentMode}, DB: ${caps.databaseMode}, Queue: ${caps.queueMode}, Worker: ${ENV.WORKER_MODE}, Engine: ${caps.engineMode})`
     );
+    console.info(
+      `[Runtime] OS=${RUNTIME_TOOL_STATUS.platform} Node=${RUNTIME_TOOL_STATUS.nodeVersion} ` +
+        `yt-dlp=${RUNTIME_TOOL_STATUS.ytDlp.version || 'unavailable'} ` +
+        `FFmpeg=${RUNTIME_TOOL_STATUS.ffmpeg.version || 'unavailable'} ` +
+        `FFprobe=${RUNTIME_TOOL_STATUS.ffprobe.version || 'unavailable'}`
+    );
+    console.info(
+      `[Storage] Temporary directory=${ENV.DOWNLOADS_DIR} writable=${downloadQueue.getStorageWritable()}`
+    );
   });
+
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.info(`[Server] Received ${signal}; stopping new requests and active jobs.`);
+    const serverClosed = new Promise<void>((resolve, reject) => {
+      httpServer.close((error) => (error ? reject(error) : resolve()));
+    });
+    const forceCloseTimer = setTimeout(() => {
+      httpServer.closeAllConnections();
+    }, 30_000);
+    forceCloseTimer.unref();
+    try {
+      await downloadQueue.stopWorkers();
+      await serverClosed;
+      await closeQueueAdapter();
+      process.exit(0);
+    } catch (error) {
+      console.error('[Server] Graceful shutdown failed:', error);
+      process.exit(1);
+    } finally {
+      clearTimeout(forceCloseTimer);
+    }
+  };
+  process.once('SIGINT', () => void shutdown('SIGINT'));
+  process.once('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
 bootstrapServer().catch((err) => {

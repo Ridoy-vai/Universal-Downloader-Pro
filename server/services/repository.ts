@@ -187,18 +187,33 @@ const DEFAULT_SETTINGS: SystemSettingsDTO = {
   maxConcurrentDownloads: 3,
   maxAllowedGuestQuality: '1080p',
   maxAllowedFreeQuality: '1080p',
+  adsEnabled: true,
+  adModeOverride: 'environment',
+  adsenseAutoAdsEnabled: false,
   adPlacements: {
-    header: true,
-    homepage_banner: true,
-    between_sections: true,
-    sidebar: true,
-    footer: true,
-    user_dashboard: true,
+    home_top: true,
+    home_sidebar: true,
+    home_middle: true,
+    home_bottom: true,
+    privacy_bottom: true,
+    terms_bottom: true,
   },
-  adsenseClientId: ENV.ADSENSE_CLIENT_ID || '',
   paymentGatewayConfigured: false,
   cookieConsentRequired: true,
 };
+
+function normalizeAdPlacements(
+  value?: Partial<SystemSettingsDTO['adPlacements']>
+): SystemSettingsDTO['adPlacements'] {
+  return {
+    home_top: value?.home_top ?? DEFAULT_SETTINGS.adPlacements.home_top,
+    home_sidebar: value?.home_sidebar ?? DEFAULT_SETTINGS.adPlacements.home_sidebar,
+    home_middle: value?.home_middle ?? DEFAULT_SETTINGS.adPlacements.home_middle,
+    home_bottom: value?.home_bottom ?? DEFAULT_SETTINGS.adPlacements.home_bottom,
+    privacy_bottom: value?.privacy_bottom ?? DEFAULT_SETTINGS.adPlacements.privacy_bottom,
+    terms_bottom: value?.terms_bottom ?? DEFAULT_SETTINGS.adPlacements.terms_bottom,
+  };
+}
 
 const DEFAULT_PLANS: Omit<PlanDTO, 'id'>[] = [
   {
@@ -269,115 +284,6 @@ const DEFAULT_PLANS: Omit<PlanDTO, 'id'>[] = [
   },
 ];
 
-function createDefaultAds(): AdvertisementDTO[] {
-  const start = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-  const end = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
-  return [
-    {
-      id: 'ad-header-1',
-      title: 'CloudVault S3 Media Archive',
-      description: 'Back up raw 4K edits and podcast masters with zero egress surprises.',
-      placement: 'header',
-      type: 'text',
-      imageUrl: '',
-      targetUrl: 'https://example.com/cloudvault',
-      ctaText: 'Explore Storage',
-      dimensions: '728x90',
-      adsenseSlotId: '',
-      startDate: start,
-      endDate: end,
-      enabled: true,
-      impressions: 0,
-      clicks: 0,
-    },
-    {
-      id: 'ad-banner-1',
-      title: 'CloudVault Object Storage for Video Teams',
-      description: 'Store, transcode, and share multi-gigabyte media libraries globally with 99.99% durability.',
-      placement: 'homepage_banner',
-      type: 'image',
-      imageUrl: '/src/assets/images/ad_cloud_storage_banner_1796195765438.jpg',
-      targetUrl: 'https://example.com/cloudvault-teams',
-      ctaText: 'Start Free Trial',
-      dimensions: '970x250',
-      adsenseSlotId: '',
-      startDate: start,
-      endDate: end,
-      enabled: true,
-      impressions: 0,
-      clicks: 0,
-    },
-    {
-      id: 'ad-between-1',
-      title: 'StreamDeck Studio Hardware Bundle',
-      description: 'Hardware audio and ingest controllers built for desktop post-production workflows.',
-      placement: 'between_sections',
-      type: 'text',
-      imageUrl: '',
-      targetUrl: 'https://example.com/studio-hardware',
-      ctaText: 'View Specs',
-      dimensions: '728x90',
-      adsenseSlotId: '',
-      startDate: start,
-      endDate: end,
-      enabled: true,
-      impressions: 0,
-      clicks: 0,
-    },
-    {
-      id: 'ad-sidebar-1',
-      title: 'SonicForge Mastering Interface',
-      description: 'Reference-grade DAC and tactile monitor controller for creators.',
-      placement: 'sidebar',
-      type: 'image',
-      imageUrl: '/src/assets/images/ad_audio_studio_square_1796195766424.jpg',
-      targetUrl: 'https://example.com/sonicforge',
-      ctaText: 'See Hardware',
-      dimensions: '300x250',
-      adsenseSlotId: '',
-      startDate: start,
-      endDate: end,
-      enabled: true,
-      impressions: 0,
-      clicks: 0,
-    },
-    {
-      id: 'ad-dashboard-1',
-      title: 'FrameSync Cloud Review',
-      description: 'Frame-accurate client feedback and timestamped notes for your exported MP4 deliverables.',
-      placement: 'user_dashboard',
-      type: 'text',
-      imageUrl: '',
-      targetUrl: 'https://example.com/framesync',
-      ctaText: 'Learn More',
-      dimensions: '728x90',
-      adsenseSlotId: '',
-      startDate: start,
-      endDate: end,
-      enabled: true,
-      impressions: 0,
-      clicks: 0,
-    },
-    {
-      id: 'ad-footer-1',
-      title: 'EdgeCDN Media Delivery',
-      description: 'Low-latency global edge caching for independent video publishers.',
-      placement: 'footer',
-      type: 'text',
-      imageUrl: '',
-      targetUrl: 'https://example.com/edgecdn',
-      ctaText: 'Read Benchmarks',
-      dimensions: '728x90',
-      adsenseSlotId: '',
-      startDate: start,
-      endDate: end,
-      enabled: true,
-      impressions: 0,
-      clicks: 0,
-    },
-  ];
-}
-
 function newId(): string {
   return crypto.randomBytes(12).toString('hex');
 }
@@ -438,7 +344,7 @@ export class Repository {
     histories: [],
     plans: DEFAULT_PLANS.map((p, idx) => ({ ...p, id: `plan-${idx + 1}` })),
     subscriptions: [],
-    ads: createDefaultAds(),
+    ads: [],
     adAnalytics: [],
     settings: { ...DEFAULT_SETTINGS },
     refreshTokens: [],
@@ -571,16 +477,6 @@ export class Repository {
     if (settingsCount === 0) {
       await SystemSettingsModel.create({ singletonKey: 'global', ...DEFAULT_SETTINGS });
     }
-    const adCount = await AdvertisementModel.countDocuments();
-    if (adCount === 0) {
-      await AdvertisementModel.insertMany(
-        createDefaultAds().map(({ id: _id, ...rest }) => ({
-          ...rest,
-          startDate: new Date(rest.startDate),
-          endDate: new Date(rest.endDate),
-        }))
-      );
-    }
   }
 
   private mapMongoUser(doc: any): StoredUser {
@@ -640,13 +536,29 @@ export class Repository {
         maxConcurrentDownloads: doc.maxConcurrentDownloads,
         maxAllowedGuestQuality: doc.maxAllowedGuestQuality,
         maxAllowedFreeQuality: doc.maxAllowedFreeQuality,
-        adPlacements: { ...DEFAULT_SETTINGS.adPlacements, ...(doc.adPlacements || {}) },
-        adsenseClientId: doc.adsenseClientId || ENV.ADSENSE_CLIENT_ID || '',
+        adsEnabled: doc.adsEnabled !== false,
+        adModeOverride: doc.adModeOverride || DEFAULT_SETTINGS.adModeOverride,
+        adsenseAutoAdsEnabled: Boolean(doc.adsenseAutoAdsEnabled),
+        adPlacements: normalizeAdPlacements(doc.adPlacements),
         paymentGatewayConfigured: Boolean(doc.paymentGatewayConfigured),
         cookieConsentRequired: Boolean(doc.cookieConsentRequired),
       };
     }
-    return { ...this.db.settings };
+    const stored = this.db.settings;
+    return {
+      ...DEFAULT_SETTINGS,
+      anonymousDownloadLimit: stored.anonymousDownloadLimit,
+      freeUserDailyLimit: stored.freeUserDailyLimit,
+      maxConcurrentDownloads: stored.maxConcurrentDownloads,
+      maxAllowedGuestQuality: stored.maxAllowedGuestQuality,
+      maxAllowedFreeQuality: stored.maxAllowedFreeQuality,
+      adsEnabled: stored.adsEnabled !== false,
+      adModeOverride: stored.adModeOverride || DEFAULT_SETTINGS.adModeOverride,
+      adsenseAutoAdsEnabled: Boolean(stored.adsenseAutoAdsEnabled),
+      adPlacements: normalizeAdPlacements(stored.adPlacements),
+      paymentGatewayConfigured: Boolean(stored.paymentGatewayConfigured),
+      cookieConsentRequired: stored.cookieConsentRequired !== false,
+    };
   }
 
   async updateSettings(patch: Partial<SystemSettingsDTO>): Promise<SystemSettingsDTO> {
@@ -662,20 +574,25 @@ export class Repository {
         maxConcurrentDownloads: updated.maxConcurrentDownloads,
         maxAllowedGuestQuality: updated.maxAllowedGuestQuality,
         maxAllowedFreeQuality: updated.maxAllowedFreeQuality,
-        adPlacements: { ...DEFAULT_SETTINGS.adPlacements, ...(updated.adPlacements || {}) },
-        adsenseClientId: updated.adsenseClientId || '',
+        adsEnabled: updated.adsEnabled !== false,
+        adModeOverride: updated.adModeOverride || DEFAULT_SETTINGS.adModeOverride,
+        adsenseAutoAdsEnabled: Boolean(updated.adsenseAutoAdsEnabled),
+        adPlacements: normalizeAdPlacements(updated.adPlacements),
         paymentGatewayConfigured: Boolean(updated.paymentGatewayConfigured),
         cookieConsentRequired: Boolean(updated.cookieConsentRequired),
       };
     }
     this.db.settings = {
+      ...DEFAULT_SETTINGS,
       ...this.db.settings,
       ...patch,
       adPlacements: {
+        ...DEFAULT_SETTINGS.adPlacements,
         ...this.db.settings.adPlacements,
         ...(patch.adPlacements || {}),
       },
     };
+    this.db.settings = await this.getSettings();
     this.saveLocal();
     return { ...this.db.settings };
   }
@@ -1310,6 +1227,7 @@ export class Repository {
     if (this.useMongo) {
       const updateDoc: Record<string, unknown> = { ...patch };
       if (patch.completedAt) updateDoc.completedAt = new Date(patch.completedAt);
+      if (patch.expiresAt) updateDoc.expiresAt = new Date(patch.expiresAt);
       const doc: any = await DownloadJobModel.findOneAndUpdate(
         { jobId },
         { $set: updateDoc },
@@ -1362,6 +1280,7 @@ export class Repository {
     if (this.useMongo) {
       const updateDoc: Record<string, unknown> = { ...patch };
       if (patch.completedAt) updateDoc.completedAt = new Date(patch.completedAt);
+      if (patch.expiresAt) updateDoc.expiresAt = new Date(patch.expiresAt);
       const updated = await DownloadJobModel.findOneAndUpdate(
         { jobId, status: { $in: expectedStatuses } },
         { $set: updateDoc },
@@ -1470,6 +1389,54 @@ export class Repository {
         activeStatuses.includes(j.status) &&
         (userId ? j.userId === userId : j.visitorId === visitorId)
     ).length;
+  }
+
+  async countActiveJobsTotal(): Promise<number> {
+    const activeStatuses: DownloadStatus[] = [
+      'queued',
+      'analyzing',
+      'downloading',
+      'processing',
+      'finalizing',
+    ];
+    if (this.useMongo) {
+      return DownloadJobModel.countDocuments({
+        status: { $in: activeStatuses },
+      });
+    }
+    return this.db.jobs.filter((job) => activeStatuses.includes(job.status)).length;
+  }
+
+  async failInterruptedJobs(): Promise<StoredJob[]> {
+    const interruptedStatuses: DownloadStatus[] = [
+      'analyzing',
+      'downloading',
+      'processing',
+      'finalizing',
+    ];
+    const jobIds = this.useMongo
+      ? (
+          await DownloadJobModel.find({ status: { $in: interruptedStatuses } })
+            .select({ jobId: 1 })
+            .lean()
+        ).map((job: { jobId: string }) => job.jobId)
+      : this.db.jobs
+          .filter((job) => interruptedStatuses.includes(job.status))
+          .map((job) => job.id);
+    const failedJobs: StoredJob[] = [];
+
+    for (const jobId of jobIds) {
+      const failedJob = await this.updateJobIfStatuses(jobId, interruptedStatuses, {
+        status: 'failed',
+        speedText: 'Failed',
+        etaText: '—',
+        downloadReady: false,
+        errorMessage: 'The server restarted before this download completed. Retry the job.',
+      });
+      if (failedJob) failedJobs.push(failedJob);
+    }
+
+    return failedJobs;
   }
 
   async listQueuedJobs(limit = 5): Promise<StoredJob[]> {
@@ -1601,7 +1568,7 @@ export class Repository {
       }
       const [docs, total] = await Promise.all([
         DownloadHistoryModel.find(filter)
-          .sort({ createdAt: -1 })
+          .sort({ createdAt: -1, _id: -1 })
           .skip((page - 1) * limit)
           .limit(limit)
           .lean(),
@@ -1642,10 +1609,55 @@ export class Repository {
           h.url.toLowerCase().includes(search)
       );
     }
+    list.sort(
+      (a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id)
+    );
     return {
       items: list.slice((page - 1) * limit, page * limit),
       total: list.length,
     };
+  }
+
+  async deleteAdminHistoryRecord(
+    id: string
+  ): Promise<{ deletedCount: number; total: number }> {
+    if (this.useMongo) {
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        return { deletedCount: 0, total: await DownloadHistoryModel.countDocuments({}) };
+      }
+      const deleted = await DownloadHistoryModel.deleteOne({
+        _id: new mongoose.Types.ObjectId(id),
+      });
+      return {
+        deletedCount: deleted.deletedCount || 0,
+        total: await DownloadHistoryModel.countDocuments({}),
+      };
+    }
+
+    const index = this.db.histories.findIndex((entry) => entry.id === id);
+    if (index >= 0) {
+      this.db.histories.splice(index, 1);
+      this.saveLocal();
+      return { deletedCount: 1, total: this.db.histories.length };
+    }
+    return { deletedCount: 0, total: this.db.histories.length };
+  }
+
+  async deleteAllAdminHistory(): Promise<{ deletedCount: number; total: number }> {
+    if (this.useMongo) {
+      const deleted = await DownloadHistoryModel.deleteMany({});
+      return {
+        deletedCount: deleted.deletedCount || 0,
+        total: await DownloadHistoryModel.countDocuments({}),
+      };
+    }
+
+    const deletedCount = this.db.histories.length;
+    if (deletedCount > 0) {
+      this.db.histories = [];
+      this.saveLocal();
+    }
+    return { deletedCount, total: this.db.histories.length };
   }
 
   async deleteHistoryRecord(id: string, owner: HistoryOwner): Promise<boolean> {

@@ -32,6 +32,8 @@ export function HomePage() {
   return (
     <PublicLayout>
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 sm:py-10 space-y-10">
+        <AdSlot placement="home_top" />
+
         {/* Hero Header + Theme Utility Bar */}
         <section className="flex flex-col md:flex-row md:items-end justify-between gap-6">
           <div className="max-w-2xl">
@@ -68,14 +70,11 @@ export function HomePage() {
           </div>
         </section>
 
-        {/* Main Workspace + Desktop Sidebar Rail (non-overlapping ads) */}
+        <DownloaderWorkspace />
+
+        {/* Supporting content is separated from the downloader controls. */}
         <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] gap-6 items-start">
-          <DownloaderWorkspace />
-
-          <div className="space-y-6">
-            <AdSlot placement="sidebar" />
-
-            <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121826] p-5 space-y-4">
+          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121826] p-5 space-y-4">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
                 Built-in Safeguards
               </h2>
@@ -99,12 +98,9 @@ export function HomePage() {
                   </p>
                 </div>
               </div>
-            </section>
-          </div>
+          </section>
+          <AdSlot placement="home_sidebar" />
         </div>
-
-        {/* Homepage Banner Ad */}
-        <AdSlot placement="homepage_banner" />
 
         {/* Supported Platforms */}
         <section aria-labelledby="platforms-heading" className="space-y-5">
@@ -139,8 +135,7 @@ export function HomePage() {
           </div>
         </section>
 
-        {/* Between Sections Ad */}
-        <AdSlot placement="between_sections" />
+        <AdSlot placement="home_middle" />
 
         {/* Pricing Plans Preview */}
         {plans.length > 0 && (

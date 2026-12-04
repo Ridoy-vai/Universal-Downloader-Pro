@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import express from 'express';
 import { once } from 'node:events';
 import { test } from 'node:test';
+import { DownloadQueueCapacityError } from '../jobs/downloadQueue';
 import type { AuthenticatedRequest } from '../middleware/auth';
 import type { StoredJob } from '../services/repository';
 import { createOutputFilename } from '../utils/filenames';
@@ -73,15 +74,17 @@ test('download start API accepts long Unicode titles and queues the original tit
         maxConcurrentDownloads: 2,
         maxAllowedGuestQuality: '1080p',
         maxAllowedFreeQuality: '1080p',
+        adsEnabled: true,
+        adModeOverride: 'environment',
+        adsenseAutoAdsEnabled: false,
         adPlacements: {
-          header: true,
-          homepage_banner: true,
-          between_sections: true,
-          sidebar: true,
-          footer: true,
-          user_dashboard: true,
+          home_top: true,
+          home_sidebar: true,
+          home_middle: true,
+          home_bottom: true,
+          privacy_bottom: true,
+          terms_bottom: true,
         },
-        adsenseClientId: '',
         paymentGatewayConfigured: false,
         cookieConsentRequired: false,
       }),
@@ -108,6 +111,7 @@ test('download start API accepts long Unicode titles and queues the original tit
       engineMode: 'metadata-only',
       ytdlpReady: false,
       ffmpegReady: false,
+      ffprobeReady: false,
       mediaDownloadSupported: true,
       ephemeralStorageOnly: false,
       maxAllowedResolutionOnHost: '1080p',
@@ -147,6 +151,7 @@ test('download start API accepts long Unicode titles and queues the original tit
           quality: item.format === 'mp3' ? '192kbps' : '720p',
         }),
       });
+
       assert.equal(response.status, 202);
       const body = (await response.json()) as { job: DownloadJobDTO };
       assert.equal(body.job.title, item.title);
@@ -215,4 +220,91 @@ test('download start API accepts long Unicode titles and queues the original tit
     server.close();
     await once(server, 'close');
   }
+});
+
+test('download start reports Render Free global capacity as HTTP 429', async (t) => {
+  const dependencies: DownloadStartDependencies = {
+    repository: {
+      getSettings: async () => ({
+        anonymousDownloadLimit: 3,
+        freeUserDailyLimit: 10,
+        maxConcurrentDownloads: 2,
+        maxAllowedGuestQuality: '1080p',
+        maxAllowedFreeQuality: '1080p',
+        adsEnabled: true,
+        adModeOverride: 'environment',
+        adsenseAutoAdsEnabled: false,
+        adPlacements: {
+          home_top: true,
+          home_sidebar: true,
+          home_middle: true,
+          home_bottom: true,
+          privacy_bottom: true,
+          terms_bottom: true,
+        },
+        paymentGatewayConfigured: false,
+        cookieConsentRequired: false,
+      }),
+      countActiveJobs: async () => 0,
+      getPlanByTier: async () => {
+        throw new Error('Anonymous requests should not query a user plan.');
+      },
+    },
+    queue: {
+      enqueueJob: async () => {
+        throw new DownloadQueueCapacityError();
+      },
+    },
+    getCapabilities: () => ({
+      ok: true,
+      deploymentMode: 'render-free',
+      databaseMode: 'mongodb',
+      queueMode: 'embedded-async',
+      workerSeparated: false,
+      redisConfigured: false,
+      redisCompatible: false,
+      redisStatusMessage: 'disabled',
+      engineMode: 'yt-dlp',
+      ytdlpReady: true,
+      ffmpegReady: true,
+      ffprobeReady: true,
+      mediaDownloadSupported: true,
+      ephemeralStorageOnly: true,
+      maxAllowedResolutionOnHost: '480p',
+      limitations: [],
+    }),
+    checkDownloadAllowedOnHost: () => ({ allowed: true }),
+    assertSafePublicUrl: async (url) => validatePublicHttpUrlSyntax(url),
+  };
+  const app = express();
+  app.use(express.json());
+  app.post(
+    '/api/downloader/start',
+    (req, _res, next) => {
+      const authenticatedRequest = req as AuthenticatedRequest;
+      authenticatedRequest.visitorId = 'test-visitor';
+      authenticatedRequest.quota = quota;
+      next();
+    },
+    createDownloadStartHandler(dependencies)
+  );
+  const server = app.listen(0);
+  await once(server, 'listening');
+  t.after(() => new Promise<void>((resolve, reject) => {
+    server.close((err) => (err ? reject(err) : resolve()));
+  }));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const response = await fetch(`http://127.0.0.1:${address.port}/api/downloader/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      url: 'https://example.com/media',
+      format: 'mp4',
+      quality: '480p',
+    }),
+  });
+  assert.equal(response.status, 429);
+  assert.equal((await response.json()).code, 'HOST_CAPACITY');
 });

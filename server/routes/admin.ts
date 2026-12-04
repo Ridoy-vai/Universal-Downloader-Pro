@@ -1,15 +1,124 @@
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import { z } from 'zod';
 import { getCapabilities } from '../jobs/queueAdapter';
+import { asyncHandler } from '../middleware/asyncHandler';
+import { historyDeletionLimiter, historyLimiter } from '../middleware/rateLimits';
 import { requireAdmin, type AuthenticatedRequest } from '../middleware/auth';
-import { repo } from '../services/repository';
+import { downloadQueue } from '../jobs/downloadQueue';
+import { repo, type Repository } from '../services/repository';
+import type { DownloadHistoryDTO } from '../../shared/types';
 
 const router = Router();
 router.use(requireAdmin);
 
+const adminHistoryQuerySchema = z
+  .object({
+    page: z
+      .string()
+      .regex(/^[1-9]\d*$/)
+      .default('1')
+      .transform(Number)
+      .pipe(z.number().int().max(1_000_000)),
+    limit: z.enum(['10', '25', '50', '100']).default('10').transform(Number),
+    search: z.string().trim().max(200).default(''),
+    status: z.enum(['all', 'completed', 'failed', 'cancelled']).default('all'),
+  })
+  .strict();
+const adminHistoryIdSchema = z.string().regex(/^[a-f\d]{24}$/i);
+type AdminStorageRepository = Pick<Repository, 'countActiveJobsTotal'>;
+type AdminStorageQueue = Pick<typeof downloadQueue, 'getStorageDiagnostics'>;
+
+type AdminHistoryRepository = Pick<
+  Repository,
+  'listHistory' | 'deleteAdminHistoryRecord' | 'deleteAllAdminHistory'
+>;
+
+export function createAdminStorageHandler(
+  repository: AdminStorageRepository = repo,
+  queue: AdminStorageQueue = downloadQueue
+) {
+  return async (_req: AuthenticatedRequest, res: Response): Promise<void> => {
+    const activeDownloads = await repository.countActiveJobsTotal();
+    res.json({
+      storage: queue.getStorageDiagnostics(activeDownloads),
+    });
+  };
+}
+
+export function createAdminHistoryHandlers(repository: AdminHistoryRepository = repo) {
+  return {
+    list: async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+      const parsed = adminHistoryQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid history pagination or filter parameters.' });
+        return;
+      }
+
+      const { page: requestedPage, limit, search, status } = parsed.data;
+      let result = await repository.listHistory({
+        all: true,
+        page: requestedPage,
+        limit,
+        search,
+        status,
+      });
+      const totalPages = Math.max(1, Math.ceil(result.total / limit));
+      const page = Math.min(requestedPage, totalPages);
+      if (page !== requestedPage) {
+        result = await repository.listHistory({ all: true, page, limit, search, status });
+      }
+
+      res.json({
+        records: result.items.map((record: DownloadHistoryDTO) => ({
+          id: record.id,
+          url: record.url,
+          platform: record.platform,
+          title: record.title,
+          channelName: record.channelName,
+          thumbnailUrl: record.thumbnailUrl,
+          format: record.format,
+          quality: record.quality,
+          fileSizeBytes: record.fileSizeBytes,
+          status: record.status,
+          createdAt: record.createdAt,
+        })),
+        total: result.total,
+        page,
+        limit,
+        totalPages,
+      });
+    },
+    deleteRecord: async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+      const parsedId = adminHistoryIdSchema.safeParse(req.params.id);
+      if (!parsedId.success) {
+        res.status(400).json({ error: 'Invalid history record ID.' });
+        return;
+      }
+      const result = await repository.deleteAdminHistoryRecord(parsedId.data);
+      if (result.deletedCount === 0) {
+        res.status(404).json({
+          error: 'History record not found.',
+          deletedCount: 0,
+          total: result.total,
+        });
+        return;
+      }
+      res.json({ ok: true, ...result });
+    },
+    deleteAll: async (_req: AuthenticatedRequest, res: Response): Promise<void> => {
+      const result = await repository.deleteAllAdminHistory();
+      res.json({ ok: true, ...result });
+    },
+  };
+}
+
+const adminHistoryHandlers = createAdminHistoryHandlers();
+
 router.get('/persistence', (_req, res) => {
   res.json({ persistence: repo.getPersistenceStatus() });
 });
+
+router.get('/storage', asyncHandler(createAdminStorageHandler()));
 
 router.get('/overview', async (_req, res) => {
   const caps = getCapabilities();
@@ -71,19 +180,13 @@ router.patch('/users/:id', async (req: AuthenticatedRequest, res) => {
   res.json({ user: repo.toPublicUser(updated, settings.freeUserDailyLimit) });
 });
 
-router.get('/history', async (req, res) => {
-  const page = Math.max(1, Number(req.query.page || 1));
-  const limit = Math.min(100, Math.max(1, Number(req.query.limit || 20)));
-  const search = typeof req.query.search === 'string' ? req.query.search : '';
-  const status = typeof req.query.status === 'string' ? req.query.status : 'all';
-
-  const result = await repo.listHistory({ all: true, page, limit, search, status });
-  res.json({
-    ...result,
-    page,
-    totalPages: Math.max(1, Math.ceil(result.total / limit)),
-  });
-});
+router.get('/history', historyLimiter, asyncHandler(adminHistoryHandlers.list));
+router.delete(
+  '/history/:id',
+  historyDeletionLimiter,
+  asyncHandler(adminHistoryHandlers.deleteRecord)
+);
+router.delete('/history', historyDeletionLimiter, asyncHandler(adminHistoryHandlers.deleteAll));
 
 router.patch('/settings', async (req, res) => {
   const schema = z.object({
@@ -92,16 +195,18 @@ router.patch('/settings', async (req, res) => {
     maxConcurrentDownloads: z.number().int().min(1).max(20).optional(),
     maxAllowedGuestQuality: z.enum(['360p', '480p', '720p', '1080p', '1440p', '2160p', 'best']).optional(),
     maxAllowedFreeQuality: z.enum(['360p', '480p', '720p', '1080p', '1440p', '2160p', 'best']).optional(),
-    adsenseClientId: z.string().trim().max(80).optional(),
+    adsEnabled: z.boolean().optional(),
+    adModeOverride: z.enum(['environment', 'disabled', 'test', 'adsense']).optional(),
+    adsenseAutoAdsEnabled: z.boolean().optional(),
     cookieConsentRequired: z.boolean().optional(),
     adPlacements: z
       .object({
-        header: z.boolean(),
-        homepage_banner: z.boolean(),
-        between_sections: z.boolean(),
-        sidebar: z.boolean(),
-        footer: z.boolean(),
-        user_dashboard: z.boolean(),
+        home_top: z.boolean(),
+        home_sidebar: z.boolean(),
+        home_middle: z.boolean(),
+        home_bottom: z.boolean(),
+        privacy_bottom: z.boolean(),
+        terms_bottom: z.boolean(),
       })
       .partial()
       .optional(),

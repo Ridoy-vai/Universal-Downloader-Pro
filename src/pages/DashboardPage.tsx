@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Clock, Download, ExternalLink, ShieldCheck } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { AdSlot } from '../components/AdSlot';
 import { DashboardLayout } from '../components/LayoutShell';
 import { useApp } from '../context/AppContext';
 import { apiRequest } from '../lib/api';
@@ -132,9 +131,6 @@ export function DashboardPage() {
             </p>
           </div>
         </section>
-
-        {/* User Dashboard Ad Slot */}
-        <AdSlot placement="user_dashboard" />
 
         {/* Recent Downloads + Account Summary */}
         <div className="grid grid-cols-1 lg:grid-cols-[1fr_320px] gap-6 items-start">

@@ -13,7 +13,7 @@ import {
   SystemSettingsModel,
   UserModel,
 } from '../models/mongooseModels';
-import { Repository } from './repository';
+import { Repository, type StoredJob } from './repository';
 
 function makeTempStore(t: TestContext): string {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'udp-repository-test-'));
@@ -96,6 +96,88 @@ test('unconfigured development keeps the explicit local JSON fallback', async (t
   assert.equal(repository.getDatabaseMode(), 'local-store');
   assert.equal(repository.getPersistenceStatus().connected, false);
   assert.equal(fs.existsSync(localStorePath), true);
+});
+
+test('startup recovery fails interrupted jobs but preserves queued jobs and completed history state', async (t) => {
+  const localStorePath = makeTempStore(t);
+  t.mock.method(console, 'warn', () => undefined);
+  const repository = new Repository({
+    mongoUri: '',
+    nodeEnv: 'development',
+    localStorePath,
+  });
+  await repository.init();
+  const now = new Date().toISOString();
+  const makeJob = (id: string, status: StoredJob['status']): StoredJob => ({
+    id,
+    userId: 'user-id',
+    visitorId: null,
+    url: 'https://example.com/media',
+    platform: 'Example',
+    title: id,
+    channelName: 'Creator',
+    thumbnailUrl: '',
+    format: 'mp4',
+    quality: '480p',
+    status,
+    progress: status === 'completed' ? 100 : 25,
+    speedText: status,
+    etaText: '—',
+    fileSizeBytes: status === 'completed' ? 1024 : null,
+    fileName: status === 'completed' ? `${id}.mp4` : null,
+    filePath: status === 'completed' ? `/tmp/${id}.mp4` : null,
+    downloadReady: status === 'completed',
+    quotaCounted: status === 'completed',
+    errorMessage: null,
+    createdAt: now,
+    completedAt: status === 'completed' ? now : null,
+    expiresAt: now,
+  });
+  await repository.createJob(makeJob('interrupted-job', 'downloading'));
+  await repository.createJob(makeJob('queued-job', 'queued'));
+  await repository.createJob(makeJob('completed-job', 'completed'));
+
+  const interrupted = await repository.failInterruptedJobs();
+
+  assert.equal(interrupted.length, 1);
+  assert.equal(interrupted[0].status, 'failed');
+  assert.match(interrupted[0].errorMessage || '', /server restarted/i);
+  assert.equal((await repository.getJob('queued-job'))?.status, 'queued');
+  assert.equal((await repository.getJob('completed-job'))?.status, 'completed');
+  assert.equal(await repository.countActiveJobsTotal(), 1);
+});
+
+test('refresh sessions persist when the local repository is reopened after a server restart', async (t) => {
+  const localStorePath = makeTempStore(t);
+  t.mock.method(console, 'warn', () => undefined);
+  const firstRepository = new Repository({
+    mongoUri: '',
+    nodeEnv: 'development',
+    localStorePath,
+  });
+  await firstRepository.init();
+
+  const rawToken = 'persisted-refresh-token';
+  const tokenHash = 'sha256-test-hash';
+  await firstRepository.saveRefreshToken({
+    userId: 'persisted-user',
+    sessionVersion: 3,
+    tokenHash,
+    userAgent: 'test browser',
+    expiresAt: new Date(Date.now() + 60_000),
+  });
+  assert.doesNotMatch(fs.readFileSync(localStorePath, 'utf8'), new RegExp(rawToken));
+
+  const restartedRepository = new Repository({
+    mongoUri: '',
+    nodeEnv: 'development',
+    localStorePath,
+  });
+  await restartedRepository.init();
+  const restored = await restartedRepository.findValidRefreshToken(tokenHash);
+  assert.equal(restored?.userId, 'persisted-user');
+  assert.equal(restored?.sessionVersion, 3);
+  assert.equal(restored?.revoked, false);
 });
 
 test('unreadable local JSON data is not overwritten', async (t) => {
@@ -523,6 +605,136 @@ test('Mongo-backed user and history operations retain actor links across reposit
   assert.equal(downloads.filter((entry) => String(entry.userId) === user.id).length, 0);
 });
 
+test('Mongo admin history pagination and deletes only affect the history collection', async (t) => {
+  const localStorePath = makeTempStore(t);
+  const historyIds = Array.from({ length: 3 }, () => new mongoose.Types.ObjectId());
+  const mongoHistories: Record<string, unknown>[] = historyIds.map((id) => ({
+    _id: id,
+    userId: new mongoose.Types.ObjectId(),
+    url: 'https://example.test/video',
+    platform: 'Example',
+    title: 'Mongo history',
+    channelName: 'Example',
+    thumbnailUrl: '',
+    format: 'mp4',
+    quality: '720p',
+    fileSizeBytes: 120,
+    status: 'completed',
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+  }));
+  const mongoDownloads: Record<string, unknown>[] = [
+    { _id: new mongoose.Types.ObjectId(), title: 'Keep download metadata' },
+    { _id: new mongoose.Types.ObjectId(), title: 'Keep another download' },
+  ];
+  const unrelatedUsers = [new mongoose.Types.ObjectId()];
+  const restores: Array<() => void> = [];
+  let historySort: Record<string, number> | null = null;
+  let downloadDeleteCalls = 0;
+  let userDeleteCalls = 0;
+  t.after(() => restores.reverse().forEach((restore) => restore()));
+
+  restores.push(
+    stubMethod(DownloadHistoryModel, 'find', () => {
+      let selected = [...mongoHistories];
+      let offset = 0;
+      let limit = selected.length;
+      const query = {
+        sort: (sort: Record<string, number>) => {
+          historySort = sort;
+          selected.sort(
+            (left, right) =>
+              String(right._id).localeCompare(String(left._id))
+          );
+          return query;
+        },
+        skip: (value: number) => {
+          offset = value;
+          return query;
+        },
+        limit: (value: number) => {
+          limit = value;
+          return query;
+        },
+        lean: async () => selected.slice(offset, offset + limit),
+      };
+      return query;
+    })
+  );
+  restores.push(
+    stubMethod(DownloadHistoryModel, 'countDocuments', async () => mongoHistories.length)
+  );
+  restores.push(
+    stubMethod(DownloadHistoryModel, 'deleteOne', async (rawFilter) => {
+      const filter = rawFilter as { _id: mongoose.Types.ObjectId };
+      const index = mongoHistories.findIndex(
+        (history) => String(history._id) === String(filter._id)
+      );
+      if (index < 0) return { deletedCount: 0 };
+      mongoHistories.splice(index, 1);
+      return { deletedCount: 1 };
+    })
+  );
+  restores.push(
+    stubMethod(DownloadHistoryModel, 'deleteMany', async () => {
+      const deletedCount = mongoHistories.length;
+      mongoHistories.splice(0, mongoHistories.length);
+      return { deletedCount };
+    })
+  );
+  restores.push(
+    stubMethod(DownloadModel, 'deleteOne', async () => {
+      downloadDeleteCalls += 1;
+      return { deletedCount: 0 };
+    })
+  );
+  restores.push(
+    stubMethod(DownloadModel, 'deleteMany', async () => {
+      downloadDeleteCalls += 1;
+      return { deletedCount: 0 };
+    })
+  );
+  restores.push(
+    stubMethod(UserModel, 'deleteMany', async () => {
+      userDeleteCalls += 1;
+      return { deletedCount: 0 };
+    })
+  );
+
+  const createMongoRepository = () =>
+    new Repository({
+      mongoUri: 'mongodb://mocked-mongo/isolated-test-db',
+      nodeEnv: 'test',
+      localStorePath,
+      connectMongo: async () => undefined,
+      isMongoConnected: () => true,
+      databaseName: () => 'isolated-test-db',
+      seedMongoDefaults: async () => undefined,
+    });
+  const repository = createMongoRepository();
+  await repository.init();
+
+  const firstPage = await repository.listHistory({ all: true, page: 1, limit: 2 });
+  assert.equal(firstPage.total, 3);
+  assert.equal(firstPage.items.length, 2);
+  assert.deepEqual(historySort, { createdAt: -1, _id: -1 });
+
+  const singleDelete = await repository.deleteAdminHistoryRecord(firstPage.items[0].id);
+  assert.deepEqual(singleDelete, { deletedCount: 1, total: 2 });
+  assert.equal(mongoDownloads.length, 2);
+  assert.equal(unrelatedUsers.length, 1);
+
+  const clearResult = await repository.deleteAllAdminHistory();
+  assert.deepEqual(clearResult, { deletedCount: 2, total: 0 });
+  assert.equal(mongoDownloads.length, 2);
+  assert.equal(unrelatedUsers.length, 1);
+  assert.equal(downloadDeleteCalls, 0);
+  assert.equal(userDeleteCalls, 0);
+
+  const restartedRepository = createMongoRepository();
+  await restartedRepository.init();
+  assert.equal((await restartedRepository.listHistory({ all: true })).total, 0);
+});
+
 test('local history deletion is owner-scoped and remains deleted after repository reinitialization', async (t) => {
   const localStorePath = makeTempStore(t);
   const createLocalRepository = () =>
@@ -558,4 +770,80 @@ test('local history deletion is owner-scoped and remains deleted after repositor
   assert.equal((await restarted.listHistory({ userId: owner.id })).total, 0);
   assert.equal((await restarted.listHistory({ userId: other.id })).total, otherHistory.total);
   assert.equal((await restarted.listHistory({ visitorId: 'visitor-owned-id' })).total, 1);
+});
+
+test('admin history pagination is stable and admin deletes preserve users and download records', async (t) => {
+  const localStorePath = makeTempStore(t);
+  const createLocalRepository = () =>
+    new Repository({ mongoUri: '', nodeEnv: 'test', localStorePath });
+  const repository = createLocalRepository();
+  await repository.init();
+  const owner = await repository.createUser({
+    fullName: 'History Owner',
+    email: 'history-owner@example.test',
+  });
+  await repository.createUser({
+    fullName: 'Unrelated User',
+    email: 'unrelated-user@example.test',
+  });
+
+  for (let index = 0; index < 12; index += 1) {
+    await repository.recordDownloadHistory({
+      userId: owner.id,
+      visitorId: null,
+      url: `https://example.test/video/${index}`,
+      platform: 'Example',
+      title: `Title ${index}`,
+      channelName: 'Example Channel',
+      thumbnailUrl: '',
+      format: 'mp4',
+      quality: '720p',
+      fileSizeBytes: 100 + index,
+      status: 'completed',
+    });
+  }
+
+  const persisted = JSON.parse(fs.readFileSync(localStorePath, 'utf8')) as {
+    users: unknown[];
+    downloads: unknown[];
+    histories: Array<{ createdAt: string }>;
+  };
+  for (const history of persisted.histories) {
+    history.createdAt = '2026-01-01T00:00:00.000Z';
+  }
+  fs.writeFileSync(localStorePath, JSON.stringify(persisted), 'utf8');
+
+  const restarted = createLocalRepository();
+  await restarted.init();
+  const firstPage = await restarted.listHistory({ all: true, page: 1, limit: 10 });
+  const secondPage = await restarted.listHistory({ all: true, page: 2, limit: 10 });
+  assert.equal(firstPage.total, 12);
+  assert.equal(firstPage.items.length, 10);
+  assert.equal(secondPage.items.length, 2);
+  assert.ok(firstPage.items[0].id > firstPage.items[1].id);
+
+  const singleDelete = await restarted.deleteAdminHistoryRecord(firstPage.items[0].id);
+  assert.deepEqual(singleDelete, { deletedCount: 1, total: 11 });
+  const afterSingleDelete = JSON.parse(fs.readFileSync(localStorePath, 'utf8')) as {
+    users: unknown[];
+    downloads: unknown[];
+    histories: unknown[];
+  };
+  assert.equal(afterSingleDelete.users.length, 2);
+  assert.equal(afterSingleDelete.downloads.length, 12);
+  assert.equal(afterSingleDelete.histories.length, 11);
+
+  const clearResult = await restarted.deleteAllAdminHistory();
+  assert.deepEqual(clearResult, { deletedCount: 11, total: 0 });
+  const afterClear = createLocalRepository();
+  await afterClear.init();
+  const finalStore = JSON.parse(fs.readFileSync(localStorePath, 'utf8')) as {
+    users: unknown[];
+    downloads: unknown[];
+    histories: unknown[];
+  };
+  assert.equal((await afterClear.listHistory({ all: true })).total, 0);
+  assert.equal(finalStore.users.length, 2);
+  assert.equal(finalStore.downloads.length, 12);
+  assert.equal(finalStore.histories.length, 0);
 });

@@ -1,6 +1,32 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { apiRequest, setInMemoryAccessToken } from '../lib/api';
-import type { AdvertisementDTO, PublicUser, QuotaSummary } from '../../shared/types';
+import { apiRequest, restoreAuthentication } from '../lib/api';
+import type {
+  AdModeOverride,
+  AdSlotPlacement,
+  PublicUser,
+  QuotaSummary,
+} from '../../shared/types';
+
+interface AdSettings {
+  adsEnabled: boolean;
+  adModeOverride: AdModeOverride;
+  adsenseAutoAdsEnabled: boolean;
+  adPlacements: Record<AdSlotPlacement, boolean>;
+}
+
+const INITIAL_AD_SETTINGS: AdSettings = {
+  adsEnabled: false,
+  adModeOverride: 'environment',
+  adsenseAutoAdsEnabled: false,
+  adPlacements: {
+    home_top: true,
+    home_sidebar: true,
+    home_middle: true,
+    home_bottom: true,
+    privacy_bottom: true,
+    terms_bottom: true,
+  },
+};
 
 export interface ToastItem {
   id: string;
@@ -14,8 +40,8 @@ interface AppContextValue {
   quota: QuotaSummary | null;
   hasAdmin: boolean;
   googleOAuthConfigured: boolean;
-  ads: AdvertisementDTO[];
-  adsenseClientId: string;
+  adSettings: AdSettings;
+  adSettingsLoaded: boolean;
   authLoading: boolean;
   theme: 'dark' | 'light';
   toggleTheme: () => void;
@@ -39,8 +65,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [quota, setQuota] = useState<QuotaSummary | null>(null);
   const [hasAdmin, setHasAdmin] = useState(true);
   const [googleOAuthConfigured, setGoogleOAuthConfigured] = useState(false);
-  const [ads, setAds] = useState<AdvertisementDTO[]>([]);
-  const [adsenseClientId, setAdsenseClientId] = useState('');
+  const [adSettings, setAdSettings] = useState<AdSettings>(INITIAL_AD_SETTINGS);
+  const [adSettingsLoaded, setAdSettingsLoaded] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [cookieConsentRequired, setCookieConsentRequired] = useState(true);
@@ -97,13 +123,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const refreshAds = useCallback(async () => {
     try {
       const data = await apiRequest<{
-        ads: AdvertisementDTO[];
-        adsenseClientId: string;
+        adsEnabled: boolean;
+        adModeOverride: AdModeOverride;
+        adsenseAutoAdsEnabled: boolean;
+        adPlacements: Record<AdSlotPlacement, boolean>;
       }>('/api/ads/active');
-      setAds(data.ads || []);
-      setAdsenseClientId(data.adsenseClientId || '');
+      setAdSettings({
+        adsEnabled: data.adsEnabled,
+        adModeOverride: data.adModeOverride,
+        adsenseAutoAdsEnabled: data.adsenseAutoAdsEnabled,
+        adPlacements: data.adPlacements,
+      });
     } catch {
-      // non-fatal
+      setAdSettings({ ...INITIAL_AD_SETTINGS, adsEnabled: false });
+    } finally {
+      setAdSettingsLoaded(true);
     }
   }, []);
 
@@ -130,7 +164,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    refreshSession().then(() => refreshAds());
+    const restoreSessionOnLoad = async () => {
+      try {
+        await restoreAuthentication();
+      } catch {
+        // A missing or expired refresh cookie means this is an anonymous session.
+      }
+      await refreshSession();
+      await refreshAds();
+    };
+    void restoreSessionOnLoad();
   }, [refreshSession, refreshAds]);
 
   const logout = useCallback(async () => {
@@ -139,7 +182,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
-    setInMemoryAccessToken(null);
     setUser(null);
     await refreshSession();
     await refreshAds();
@@ -162,8 +204,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         quota,
         hasAdmin,
         googleOAuthConfigured,
-        ads,
-        adsenseClientId,
+        adSettings,
+        adSettingsLoaded,
         authLoading,
         theme,
         toggleTheme,

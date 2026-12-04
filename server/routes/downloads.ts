@@ -19,6 +19,7 @@ import {
 } from '../middleware/rateLimits';
 import { analyzeMediaUrl } from '../services/extractor';
 import { repo, type HistoryOwner, type Repository, type StoredJob } from '../services/repository';
+import { TemporaryStorageBusyError } from '../services/tempStorage';
 import { createDownloadStartHandler, toPublicJob } from './downloadStart';
 import { assertSafePublicUrl, resolveSafeDownloadPath } from '../utils/ssrf';
 import {
@@ -37,6 +38,129 @@ function canAccessJob(req: AuthenticatedRequest, job: StoredJob): boolean {
     return false;
   }
   return Boolean(job.visitorId && req.visitorId && job.visitorId === req.visitorId);
+}
+
+type DownloadFileRepository = Pick<Repository, 'getJob' | 'updateJob'>;
+type DownloadFileQueue = Pick<
+  typeof downloadQueue,
+  'acquireFileTransfer' | 'cleanupJobFiles'
+>;
+
+export function createDownloadFileHandler(
+  dependencies: {
+    repository: DownloadFileRepository;
+    queue: DownloadFileQueue;
+    downloadsDir: string;
+  } = { repository: repo, queue: downloadQueue, downloadsDir: ENV.DOWNLOADS_DIR }
+) {
+  return async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    const { repository, queue, downloadsDir } = dependencies;
+    const job = await repository.getJob(req.params.id);
+    if (!job || !canAccessJob(req, job)) {
+      res.status(404).json({ error: 'Download file not found.' });
+      return;
+    }
+    if (job.status !== 'completed') {
+      res.status(400).json({ error: 'File is not ready for download.' });
+      return;
+    }
+
+    const expiresAt = Date.parse(job.expiresAt);
+    const expired = Number.isFinite(expiresAt) && expiresAt <= Date.now();
+    if (expired || !job.filePath) {
+      await repository.updateJob(job.id, {
+        filePath: null,
+        downloadReady: false,
+        errorMessage: 'Temporary file expired and was cleaned up. Please retry the download.',
+      });
+      res.status(410).json({
+        error: 'Temporary file expired and was cleaned up. Please retry the download.',
+      });
+      return;
+    }
+    if (!job.downloadReady || !job.fileName) {
+      res.status(400).json({ error: 'File is not ready for download.' });
+      return;
+    }
+
+    let safePath: string;
+    try {
+      safePath = resolveSafeDownloadPath(downloadsDir, job.id, job.fileName);
+    } catch {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    if (!fs.existsSync(safePath)) {
+      await repository.updateJob(job.id, {
+        filePath: null,
+        downloadReady: false,
+        errorMessage: 'Temporary file expired and was cleaned up. Please retry the download.',
+      });
+      res.status(410).json({
+        error: 'Temporary file expired and was cleaned up. Please retry the download.',
+      });
+      return;
+    }
+
+    let releaseTransfer: (() => void) | null = null;
+    try {
+      releaseTransfer = queue.acquireFileTransfer(job.id);
+    } catch (error) {
+      if (error instanceof TemporaryStorageBusyError) {
+        res.status(503).json({
+          error: 'The file is currently being cleaned up or streamed. Please retry shortly.',
+        });
+        return;
+      }
+      console.error(`[Download] Could not reserve file transfer for job ${job.id}:`, error);
+      res.status(410).json({
+        error: 'Temporary file expired and was cleaned up. Please retry the download.',
+      });
+      return;
+    }
+
+    let responseFinished = false;
+    let cleanupStarted = false;
+    const release = () => {
+      releaseTransfer?.();
+      releaseTransfer = null;
+    };
+    res.setHeader('Content-Type', job.format === 'mp3' ? 'audio/mpeg' : 'video/mp4');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.once('finish', () => {
+      responseFinished = true;
+      if (cleanupStarted) return;
+      cleanupStarted = true;
+      release();
+      try {
+        queue.cleanupJobFiles(job.id);
+      } catch (error) {
+        console.error(`[Cleanup] Failed removing delivered file for job ${job.id}:`, error);
+      }
+      repository
+        .updateJob(job.id, {
+          filePath: null,
+          downloadReady: false,
+        })
+        .catch((error) => {
+          console.error(`[Cleanup] Failed updating delivered job ${job.id}:`, error);
+        });
+    });
+    res.once('close', () => {
+      if (!responseFinished) release();
+    });
+    res.download(safePath, job.fileName, (err) => {
+      if (!err) return;
+      release();
+      console.error(`[Download] File stream failed for job ${job.id}:`, err.message);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'The file could not be streamed. Please retry the download.' });
+      } else if (!res.destroyed) {
+        res.destroy(err);
+      }
+    });
+  };
 }
 
 function getHistoryOwner(req: AuthenticatedRequest): HistoryOwner | null {
@@ -285,42 +409,11 @@ router.post('/jobs/:id/retry', retryLimiter, asyncHandler(async (req: Authentica
   res.status(202).json({ job: toPublicJob(retried) });
 }));
 
-router.get('/jobs/:id/file', fileDownloadLimiter, asyncHandler(async (req: AuthenticatedRequest, res) => {
-  const job = await repo.getJob(req.params.id);
-  if (!job || !canAccessJob(req, job)) {
-    res.status(404).json({ error: 'Download file not found.' });
-    return;
-  }
-  if (job.status !== 'completed' || !job.downloadReady || !job.filePath || !job.fileName) {
-    res.status(400).json({ error: 'File is not ready for download.' });
-    return;
-  }
-
-  const releaseTransfer = downloadQueue.acquireFileTransfer(job.id);
-  try {
-    const safePath = resolveSafeDownloadPath(ENV.DOWNLOADS_DIR, job.id, job.fileName);
-    if (!fs.existsSync(safePath)) {
-      releaseTransfer();
-      res.status(410).json({ error: 'Temporary file expired and was cleaned up. Please retry the download.' });
-      return;
-    }
-    res.setHeader('Content-Type', job.format === 'mp3' ? 'audio/mpeg' : 'video/mp4');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.once('finish', releaseTransfer);
-    res.once('close', releaseTransfer);
-    res.download(safePath, job.fileName, (err) => {
-      if (!err) return;
-      releaseTransfer();
-      console.error(`[Download] File stream failed for job ${job.id}:`, err.message);
-      if (!res.headersSent) {
-        res.status(500).json({ error: 'The file could not be streamed. Please retry the download.' });
-      }
-    });
-  } catch {
-    releaseTransfer();
-    res.status(403).json({ error: 'Access denied.' });
-  }
-}));
+router.get(
+  '/jobs/:id/file',
+  fileDownloadLimiter,
+  asyncHandler(createDownloadFileHandler())
+);
 
 router.get('/history', historyLimiter, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const page = Number(req.query.page || 1);

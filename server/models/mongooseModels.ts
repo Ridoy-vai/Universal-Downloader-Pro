@@ -104,6 +104,7 @@ const DownloadHistorySchema = new Schema(
   { timestamps: true }
 );
 DownloadHistorySchema.index({ userId: 1, createdAt: -1 });
+DownloadHistorySchema.index({ createdAt: -1, _id: -1 });
 
 const PlanSchema = new Schema(
   {
@@ -194,15 +195,21 @@ const SystemSettingsSchema = new Schema(
       enum: ['360p', '480p', '720p', '1080p', '1440p', '2160p', 'best'],
       default: '1080p',
     },
-    adPlacements: {
-      header: { type: Boolean, default: true },
-      homepage_banner: { type: Boolean, default: true },
-      between_sections: { type: Boolean, default: true },
-      sidebar: { type: Boolean, default: true },
-      footer: { type: Boolean, default: true },
-      user_dashboard: { type: Boolean, default: true },
+    adsEnabled: { type: Boolean, default: true },
+    adModeOverride: {
+      type: String,
+      enum: ['environment', 'disabled', 'test', 'adsense'],
+      default: 'environment',
     },
-    adsenseClientId: { type: String, default: '' },
+    adsenseAutoAdsEnabled: { type: Boolean, default: false },
+    adPlacements: {
+      home_top: { type: Boolean, default: true },
+      home_sidebar: { type: Boolean, default: true },
+      home_middle: { type: Boolean, default: true },
+      home_bottom: { type: Boolean, default: true },
+      privacy_bottom: { type: Boolean, default: true },
+      terms_bottom: { type: Boolean, default: true },
+    },
     paymentGatewayConfigured: { type: Boolean, default: false },
     cookieConsentRequired: { type: Boolean, default: true },
   },

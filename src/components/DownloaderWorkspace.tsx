@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   CheckCircle2,
+  Clipboard,
   Download,
   FileAudio,
   FileVideo,
@@ -11,11 +12,23 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  X,
   XCircle,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
-import { ApiError, apiRequest, apiUrl } from '../lib/api';
+import { ApiError, apiFetch, apiRequest, apiUrl } from '../lib/api';
+import {
+  hasActiveDownloadJobs,
+  mergeDownloadJobs,
+  transferDownloadOnce,
+  type DownloadDeliveryStatus,
+} from '../lib/downloadDelivery';
+import {
+  createClearedUrlInputState,
+  readClipboardUrl,
+  shouldShowClearUrlButton,
+} from '../lib/urlInput';
 import {
   detectPlatform,
   formatBytes,
@@ -46,6 +59,7 @@ export function DownloaderWorkspace() {
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [metadata, setMetadata] = useState<MediaMetadata | null>(null);
   const [thumbFailed, setThumbFailed] = useState(false);
+  const [pastingUrl, setPastingUrl] = useState(false);
 
   const [format, setFormat] = useState<MediaFormat>('mp4');
   const [selectedQuality, setSelectedQuality] = useState<string>('720p');
@@ -64,14 +78,17 @@ export function DownloaderWorkspace() {
   const cancelAttemptedRef = useRef<Set<string>>(new Set());
   const cancelRequestedRef = useRef<Set<string>>(new Set());
   const [cancelRequestedIds, setCancelRequestedIds] = useState<Set<string>>(new Set());
-  const [savingJobIds, setSavingJobIds] = useState<Set<string>>(new Set());
+  const [deliveryStatuses, setDeliveryStatuses] = useState<
+    Record<string, DownloadDeliveryStatus>
+  >({});
+  const analyzeRequestIdRef = useRef(0);
 
   function addNewJob(job: DownloadJobDTO): void {
     autoSaveCandidatesRef.current.add(job.id);
     setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)].slice(0, 30));
   }
 
-  function triggerAutoSave(job: DownloadJobDTO): void {
+  async function triggerAutoSave(job: DownloadJobDTO): Promise<void> {
     if (
       !job.downloadReady ||
       !job.fileName ||
@@ -81,37 +98,56 @@ export function DownloaderWorkspace() {
       typeof document === 'undefined'
     ) return;
 
-    autoSaveStartedRef.current.add(job.id);
-    setSavingJobIds((current) => new Set(current).add(job.id));
-    const link = document.createElement('a');
-    link.href = apiUrl(`/api/downloader/jobs/${job.id}/file`);
-    link.download = job.fileName;
-    link.style.display = 'none';
-    let downloadTriggered = false;
-    try {
-      document.body.appendChild(link);
-      link.click();
-      downloadTriggered = true;
-    } catch {
-      setSavingJobIds((current) => {
-        const next = new Set(current);
-        next.delete(job.id);
-        return next;
+    const result = await transferDownloadOnce(
+      job.id,
+      job.fileName,
+      autoSaveStartedRef.current,
+      (id) => apiFetch(`/api/downloader/jobs/${encodeURIComponent(id)}/file`),
+      (blob, fileName) => {
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = fileName;
+        link.style.display = 'none';
+        try {
+          document.body.appendChild(link);
+          link.click();
+        } finally {
+          link.remove();
+          window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+        }
+      },
+      (id, status) =>
+        setDeliveryStatuses((current) => ({ ...current, [id]: status }))
+    );
+
+    if (result.status === 'delivered') {
+      setJobs((current) =>
+        current.map((item) =>
+          item.id === job.id
+            ? { ...item, downloadReady: false, fileExpired: true }
+            : item
+        )
+      );
+      pushToast({
+        type: 'success',
+        title: 'Download delivered',
+        message:
+          'The complete file transfer reached your browser. Your browser may prompt you to save it; the server cannot confirm whether it was written to disk.',
       });
+    } else if (result.status === 'expired') {
       pushToast({
         type: 'error',
-        title: 'Automatic saving failed',
-        message: 'Use Save File to download the completed media.',
+        title: 'Download file expired',
+        message: result.error?.message || 'Retry the download to create a new file.',
       });
-    } finally {
-      link.remove();
+    } else if (result.status === 'failed') {
+      pushToast({
+        type: 'error',
+        title: 'File transfer failed',
+        message: `${result.error?.message || 'The transfer was interrupted.'} Use Save File to try again.`,
+      });
     }
-    if (!downloadTriggered) return;
-    pushToast({
-      type: 'info',
-      title: 'Saving download',
-      message: `Your browser should be saving ${job.fileName}. If it does not, use Save File.`,
-    });
   }
 
   const detectedPlatform = useMemo(() => {
@@ -127,15 +163,7 @@ export function DownloaderWorkspace() {
       const data = await apiRequest<{ jobs: DownloadJobDTO[] }>('/api/downloader/jobs');
       const incoming = data.jobs || [];
       setJobs((current) => {
-        const byId = new Map(incoming.map((job) => [job.id, job]));
-        for (const job of current) {
-          if (autoSaveCandidatesRef.current.has(job.id) && !byId.has(job.id)) {
-            byId.set(job.id, job);
-          }
-        }
-        return [...byId.values()].sort(
-          (left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt)
-        );
+        return mergeDownloadJobs(incoming, current, autoSaveCandidatesRef.current);
       });
       setCancelRequestedIds((current) => {
         const next = new Set(current);
@@ -146,7 +174,17 @@ export function DownloaderWorkspace() {
         return next;
       });
 
-      for (const job of incoming) triggerAutoSave(job);
+      for (const job of incoming) {
+        if (job.fileExpired) {
+          setDeliveryStatuses((current) =>
+            current[job.id] === 'delivered'
+              ? current
+              : { ...current, [job.id]: 'expired' }
+          );
+        } else {
+          void triggerAutoSave(job);
+        }
+      }
 
       if (!initialJobsLoadedRef.current) {
         for (const j of incoming) {
@@ -196,13 +234,7 @@ export function DownloaderWorkspace() {
     }
   }, [authLoading, loadJobs]);
 
-  const hasActiveJobs = useMemo(
-    () =>
-      jobs.some((j) =>
-        ['queued', 'analyzing', 'downloading', 'processing', 'finalizing'].includes(j.status)
-      ),
-    [jobs]
-  );
+  const hasActiveJobs = useMemo(() => hasActiveDownloadJobs(jobs), [jobs]);
 
   useEffect(() => {
     if (!hasActiveJobs) return;
@@ -246,6 +278,46 @@ export function DownloaderWorkspace() {
     }
   }, [availableFormats, selectedQuality]);
 
+  function updateUrlInput(value: string) {
+    analyzeRequestIdRef.current += 1;
+    setAnalyzing(false);
+    setAnalyzeError(null);
+    setUrlInput(value);
+  }
+
+  async function handlePasteUrl() {
+    setPastingUrl(true);
+    try {
+      const pastedUrl = await readClipboardUrl(
+        typeof navigator !== 'undefined' && navigator.clipboard
+          ? () => navigator.clipboard.readText()
+          : undefined
+      );
+      updateUrlInput(pastedUrl);
+    } catch (error) {
+      pushToast({
+        type: 'error',
+        title: 'Could not paste URL',
+        message: (error as Error).message,
+      });
+    } finally {
+      setPastingUrl(false);
+    }
+  }
+
+  function handleClearUrl() {
+    analyzeRequestIdRef.current += 1;
+    const cleared = createClearedUrlInputState();
+    setUrlInput(cleared.urlInput);
+    setAnalyzeError(cleared.analyzeError);
+    setMetadata(cleared.metadata);
+    setThumbFailed(cleared.thumbFailed);
+    setSelectedPlaylistUrls(cleared.selectedPlaylistUrls);
+    setFormat(cleared.format);
+    setSelectedQuality(cleared.selectedQuality);
+    setAnalyzing(cleared.analyzing);
+  }
+
   async function handleAnalyze(e?: React.FormEvent) {
     if (e) e.preventDefault();
     if (!urlInput.trim()) {
@@ -256,6 +328,7 @@ export function DownloaderWorkspace() {
       setAnalyzeError(`URL: URL must be ${MAX_DOWNLOAD_URL_LENGTH} characters or fewer.`);
       return;
     }
+    const requestId = ++analyzeRequestIdRef.current;
     setAnalyzing(true);
     setAnalyzeError(null);
     setThumbFailed(false);
@@ -265,6 +338,7 @@ export function DownloaderWorkspace() {
         method: 'POST',
         body: JSON.stringify({ url: urlInput.trim() }),
       });
+      if (requestId !== analyzeRequestIdRef.current) return;
       setMetadata(data.metadata);
       if (data.metadata.isPlaylist && data.metadata.playlistEntries) {
         setSelectedPlaylistUrls(data.metadata.playlistEntries.map((p) => p.url));
@@ -272,10 +346,12 @@ export function DownloaderWorkspace() {
         setSelectedPlaylistUrls([]);
       }
     } catch (err) {
-      setMetadata(null);
-      setAnalyzeError((err as Error).message || 'Unable to inspect this URL.');
+      if (requestId === analyzeRequestIdRef.current) {
+        setMetadata(null);
+        setAnalyzeError((err as Error).message || 'Unable to inspect this URL.');
+      }
     } finally {
-      setAnalyzing(false);
+      if (requestId === analyzeRequestIdRef.current) setAnalyzing(false);
     }
   }
 
@@ -578,10 +654,37 @@ export function DownloaderWorkspace() {
                     id="media-url-input"
                     type="url"
                     value={urlInput}
-                    onChange={(e) => setUrlInput(e.target.value)}
+                    onChange={(e) => updateUrlInput(e.target.value)}
                     placeholder="Paste YouTube, Vimeo, TikTok, Instagram, X, Reddit, or Dailymotion URL..."
-                    className="w-full min-w-0 max-w-full pl-10 pr-4 py-3 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    className="w-full min-w-0 max-w-full pl-10 pr-24 py-3 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   />
+                  <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void handlePasteUrl()}
+                      disabled={pastingUrl}
+                      aria-label="Paste URL from clipboard"
+                      className="inline-flex items-center gap-1 rounded px-2 py-1.5 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50"
+                    >
+                      {pastingUrl ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Clipboard className="w-3.5 h-3.5" />
+                      )}
+                      Paste
+                    </button>
+                    {shouldShowClearUrlButton(urlInput) && (
+                      <button
+                        type="button"
+                        onClick={handleClearUrl}
+                        aria-label="Clear URL"
+                        title="Clear URL"
+                        className="inline-flex items-center justify-center rounded p-1.5 text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <button
                   type="submit"
@@ -605,7 +708,7 @@ export function DownloaderWorkspace() {
                   <button
                     key={sample.url}
                     type="button"
-                    onClick={() => setUrlInput(sample.url)}
+                    onClick={() => updateUrlInput(sample.url)}
                     className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
                   >
                     {sample.label}
@@ -971,7 +1074,8 @@ export function DownloaderWorkspace() {
                 'processing',
               ].includes(job.status);
               const cancellationRequested = cancelRequestedIds.has(job.id);
-              const saving = savingJobIds.has(job.id);
+              const deliveryStatus = deliveryStatuses[job.id];
+              const transferring = deliveryStatus === 'transferring';
               return (
                 <div
                   key={job.id}
@@ -1002,7 +1106,9 @@ export function DownloaderWorkspace() {
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
-                      {job.status === 'completed' && job.downloadReady && (
+                      {job.status === 'completed' &&
+                        job.downloadReady &&
+                        deliveryStatus !== 'expired' && (
                         <a
                           href={apiUrl(`/api/downloader/jobs/${job.id}/file`)}
                           download={job.fileName || undefined}
@@ -1028,7 +1134,9 @@ export function DownloaderWorkspace() {
                           <span>{cancellationRequested ? 'Cancelling…' : 'Cancel'}</span>
                         </button>
                       )}
-                      {(job.status === 'failed' || job.status === 'cancelled') && (
+                      {(job.status === 'failed' ||
+                        job.status === 'cancelled' ||
+                        deliveryStatus === 'expired') && (
                         <button
                           type="button"
                           onClick={() => handleRetry(job.id)}
@@ -1057,10 +1165,25 @@ export function DownloaderWorkspace() {
                       />
                     </div>
                     <div className="flex items-center gap-2 text-xs font-mono text-slate-600 dark:text-slate-400 shrink-0">
-                      {job.status === 'completed' && saving ? (
+                      {job.status === 'completed' && transferring ? (
                         <span className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 font-sans font-medium">
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          Saving…
+                          Transferring…
+                        </span>
+                      ) : job.status === 'completed' && deliveryStatus === 'delivered' ? (
+                        <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-sans font-medium">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Download delivered
+                        </span>
+                      ) : job.status === 'completed' && deliveryStatus === 'expired' ? (
+                        <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-sans font-medium">
+                          <AlertCircle className="w-3.5 h-3.5" />
+                          File expired
+                        </span>
+                      ) : job.status === 'completed' && deliveryStatus === 'failed' ? (
+                        <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 font-sans font-medium">
+                          <AlertCircle className="w-3.5 h-3.5" />
+                          Transfer failed
                         </span>
                       ) : job.status === 'completed' ? (
                         <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-sans font-medium">

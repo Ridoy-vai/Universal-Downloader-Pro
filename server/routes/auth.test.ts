@@ -1,18 +1,31 @@
 import assert from 'node:assert/strict';
 import bcrypt from 'bcryptjs';
+import cookieParser from 'cookie-parser';
 import express from 'express';
 import type { AddressInfo } from 'node:net';
 import { once } from 'node:events';
 import { test, type TestContext } from 'node:test';
 import { asyncHandler } from '../middleware/asyncHandler';
 import type { AuthEmailService } from '../services/authEmail';
-import { hashToken } from '../middleware/auth';
-import { repo, type Repository, type StoredUser } from '../services/repository';
+import {
+  ACCESS_COOKIE_NAME,
+  hashToken,
+  issueAuthCookiesAndTokens,
+  REFRESH_COOKIE_NAME,
+} from '../middleware/auth';
+import {
+  repo,
+  type Repository,
+  type StoredRefreshToken,
+  type StoredUser,
+} from '../services/repository';
 import {
   createChangePasswordHandler,
   createForgotPasswordHandler,
   createLoginHandler,
+  createLogoutHandler,
   createRegistrationHandler,
+  createRefreshHandler,
   createResetPasswordHandler,
 } from './auth';
 import type { AuthenticatedRequest } from '../middleware/auth';
@@ -32,19 +45,28 @@ type AuthTestRepository = Pick<
   | 'consumePasswordResetToken'
   | 'clearPasswordResetToken'
   | 'revokeAllUserTokens'
+  | 'findUserById'
+  | 'saveRefreshToken'
+  | 'findValidRefreshToken'
+  | 'revokeRefreshToken'
 >;
 
 function createMemoryMongoRepository(): {
   repository: AuthTestRepository;
   users: Map<string, StoredUser>;
   revokedUsers: Set<string>;
+  refreshTokens: Map<string, StoredRefreshToken>;
 } {
   const users = new Map<string, StoredUser>();
   const revokedUsers = new Set<string>();
+  const refreshTokens = new Map<string, StoredRefreshToken>();
   let nextId = 0;
   const repository: AuthTestRepository = {
     async findUserByEmail(email) {
       return users.get(email.trim().toLowerCase()) || null;
+    },
+    async findUserById(id) {
+      return [...users.values()].find((user) => user.id === id) || null;
     },
     async createUser(input) {
       const email = input.email.trim().toLowerCase();
@@ -135,6 +157,27 @@ function createMemoryMongoRepository(): {
     },
     async revokeAllUserTokens(userId) {
       revokedUsers.add(userId);
+      for (const token of refreshTokens.values()) {
+        if (token.userId === userId) token.revoked = true;
+      }
+    },
+    async saveRefreshToken(input) {
+      refreshTokens.set(input.tokenHash, {
+        id: `test-refresh-${refreshTokens.size + 1}`,
+        ...input,
+        expiresAt: input.expiresAt.toISOString(),
+        revoked: false,
+      });
+    },
+    async findValidRefreshToken(tokenHash) {
+      const token = refreshTokens.get(tokenHash);
+      return token && !token.revoked && new Date(token.expiresAt).getTime() > Date.now()
+        ? token
+        : null;
+    },
+    async revokeRefreshToken(tokenHash) {
+      const token = refreshTokens.get(tokenHash);
+      if (token) token.revoked = true;
     },
     async linkVisitorToUser() {},
     toPublicUser(user, dailyLimit) {
@@ -147,7 +190,7 @@ function createMemoryMongoRepository(): {
       return repo.getPlanByTier(tier);
     },
   };
-  return { repository, users, revokedUsers };
+  return { repository, users, revokedUsers, refreshTokens };
 }
 
 async function startAuthServer(
@@ -158,15 +201,18 @@ async function startAuthServer(
     async sendPasswordReset() {},
     async sendPasswordChanged() {},
   },
-  authenticatedUser?: StoredUser
+  authenticatedUser?: StoredUser,
+  issueTokens: typeof issueAuthCookiesAndTokens = async () => {}
 ): Promise<string> {
   forgotPasswordLimiter.resetKey('127.0.0.1');
   resetPasswordLimiter.resetKey('127.0.0.1');
   const app = express();
+  app.use(cookieParser());
   app.use(express.json());
-  const issueTokens = async () => ({ accessToken: 'test-access-token' });
   app.post('/register', asyncHandler(createRegistrationHandler(repository, issueTokens)));
   app.post('/login', asyncHandler(createLoginHandler(repository, issueTokens)));
+  app.post('/refresh', asyncHandler(createRefreshHandler(repository, issueTokens)));
+  app.post('/logout', asyncHandler(createLogoutHandler(repository)));
   app.post('/forgot-password', forgotPasswordLimiter, asyncHandler(createForgotPasswordHandler(repository, emailService)));
   app.post('/reset-password', resetPasswordLimiter, asyncHandler(createResetPasswordHandler(repository, emailService)));
   if (authenticatedUser) {
@@ -264,8 +310,113 @@ test('registration stores a bcrypt hash and login verifies the stored user', asy
     }),
   });
   assert.equal(login.status, 200);
-  assert.equal((await login.json()).accessToken, 'test-access-token');
+  assert.equal('accessToken' in await login.json(), false);
   assert.ok(storedUser.lastLoginAt);
+});
+
+function getSetCookie(response: Response, cookieName: string): string {
+  const cookie = response.headers
+    .getSetCookie()
+    .find((value) => value.startsWith(`${cookieName}=`));
+  assert.ok(cookie, `Expected a ${cookieName} Set-Cookie header`);
+  return cookie;
+}
+
+function getCookiePair(setCookie: string): string {
+  return setCookie.split(';', 1)[0];
+}
+
+test('login session survives browser and server restart simulation and rotates refresh cookies', async (t) => {
+  const store = createMemoryMongoRepository();
+  const passwordHash = await bcrypt.hash('Correct1! battery', 12);
+  await store.repository.createUser({
+    fullName: 'Persistent Session',
+    email: 'session@example.test',
+    passwordHash,
+  });
+  const issueTokens = (req: Parameters<typeof issueAuthCookiesAndTokens>[0], res: Parameters<typeof issueAuthCookiesAndTokens>[1], user: StoredUser) =>
+    issueAuthCookiesAndTokens(req, res, user, store.repository);
+  const loginServer = await startAuthServer(store.repository, t, undefined, undefined, issueTokens);
+  const login = await fetch(`${loginServer}/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'session@example.test', password: 'Correct1! battery' }),
+  });
+  assert.equal(login.status, 200);
+
+  const accessCookie = getSetCookie(login, ACCESS_COOKIE_NAME);
+  const refreshCookie = getSetCookie(login, REFRESH_COOKIE_NAME);
+  assert.match(accessCookie, /HttpOnly/i);
+  assert.match(accessCookie, /Max-Age=900/i);
+  assert.match(refreshCookie, /HttpOnly/i);
+  assert.match(refreshCookie, /Max-Age=604800/i);
+  assert.match(refreshCookie, /Expires=/i);
+  assert.match(refreshCookie, /Path=\//i);
+  assert.match(refreshCookie, /SameSite=Lax/i);
+  assert.doesNotMatch(refreshCookie, /;\s*(Secure|Domain)=?/i);
+
+  const oldRefresh = getCookiePair(refreshCookie).slice(`${REFRESH_COOKIE_NAME}=`.length);
+  const oldHash = hashToken(oldRefresh);
+
+  // A new server instance receives only the persistent refresh cookie after browser restart.
+  const restartedServer = await startAuthServer(store.repository, t, undefined, undefined, issueTokens);
+  const refreshed = await fetch(`${restartedServer}/refresh`, {
+    method: 'POST',
+    headers: { cookie: getCookiePair(refreshCookie) },
+  });
+  assert.equal(refreshed.status, 200);
+  assert.equal('accessToken' in await refreshed.json(), false);
+  assert.equal(store.refreshTokens.get(oldHash)?.revoked, true);
+
+  const rotatedCookie = getSetCookie(refreshed, REFRESH_COOKIE_NAME);
+  const rotatedRefresh = getCookiePair(rotatedCookie).slice(`${REFRESH_COOKIE_NAME}=`.length);
+  assert.notEqual(rotatedRefresh, oldRefresh);
+  assert.equal(store.refreshTokens.get(hashToken(rotatedRefresh))?.revoked, false);
+  assert.ok(getSetCookie(refreshed, ACCESS_COOKIE_NAME));
+});
+
+test('expired refresh sessions are rejected and logout revokes valid sessions', async (t) => {
+  const store = createMemoryMongoRepository();
+  const user = await store.repository.createUser({
+    fullName: 'Expired Session',
+    email: 'expired@example.test',
+  });
+  const expiredRawToken = 'expired-refresh-token';
+  await store.repository.saveRefreshToken({
+    userId: user.id,
+    sessionVersion: user.sessionVersion,
+    tokenHash: hashToken(expiredRawToken),
+    userAgent: '',
+    expiresAt: new Date(Date.now() - 1000),
+  });
+  const server = await startAuthServer(store.repository, t);
+
+  const expired = await fetch(`${server}/refresh`, {
+    method: 'POST',
+    headers: { cookie: `${REFRESH_COOKIE_NAME}=${expiredRawToken}` },
+  });
+  assert.equal(expired.status, 401);
+  assert.ok(expired.headers.getSetCookie().some((cookie) =>
+    cookie.startsWith(`${REFRESH_COOKIE_NAME}=`)
+  ));
+
+  const validRawToken = 'logout-refresh-token';
+  await store.repository.saveRefreshToken({
+    userId: user.id,
+    sessionVersion: user.sessionVersion,
+    tokenHash: hashToken(validRawToken),
+    userAgent: '',
+    expiresAt: new Date(Date.now() + 60_000),
+  });
+  const logout = await fetch(`${server}/logout`, {
+    method: 'POST',
+    headers: { cookie: `${REFRESH_COOKIE_NAME}=${validRawToken}` },
+  });
+  assert.equal(logout.status, 200);
+  assert.equal(store.refreshTokens.get(hashToken(validRawToken))?.revoked, true);
+  assert.ok(logout.headers.getSetCookie().some((cookie) =>
+    cookie.startsWith(`${REFRESH_COOKIE_NAME}=`)
+  ));
 });
 
 test('registration rejects duplicate email including a unique-index race', async (t) => {
@@ -416,6 +567,14 @@ test('password reset consumes an unexpired token once, rehashes password, and in
     email: 'owner@example.test',
     passwordHash: oldHash,
   });
+  const activeRefreshToken = 'active-refresh-before-reset';
+  await store.repository.saveRefreshToken({
+    userId: user.id,
+    sessionVersion: user.sessionVersion,
+    tokenHash: hashToken(activeRefreshToken),
+    userAgent: '',
+    expiresAt: new Date(Date.now() + 60_000),
+  });
   const rawToken = `r1_${'A'.repeat(43)}`;
   await store.repository.updateUser(user.id, {
     resetPasswordTokenHash: hashToken(rawToken),
@@ -448,6 +607,7 @@ test('password reset consumes an unexpired token once, rehashes password, and in
   assert.equal(user.sessionVersion, 1);
   assert.deepEqual(user.passwordHistory, [oldHash]);
   assert.equal(store.revokedUsers.has(user.id), true);
+  assert.equal(store.refreshTokens.get(hashToken(activeRefreshToken))?.revoked, true);
   assert.deepEqual(notified, [user.email]);
   assert.equal((await reset()).status, 400);
 });

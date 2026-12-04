@@ -1,41 +1,130 @@
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import os from 'node:os';
 import path from 'node:path';
 import type { Request } from 'express';
 import type { DeploymentMode } from '../../shared/types';
+import { resolveBinary, resolveFfprobeBinary } from './binaries';
+import {
+  clampRenderFreeResourceLimits,
+  RENDER_FREE_LIMITS,
+} from './capabilities';
 
 const EPHEMERAL_ACCESS_SECRET = crypto.randomBytes(32).toString('hex');
 const EPHEMERAL_REFRESH_SECRET = crypto.randomBytes(32).toString('hex');
 const EPHEMERAL_COOKIE_SECRET = crypto.randomBytes(32).toString('hex');
 
-function detectBinary(configuredPath: string | undefined, binaryName: string): string | null {
-  const versionFlag = binaryName === 'ffmpeg' ? '-version' : '--version';
-  if (configuredPath && configuredPath.trim()) {
-    try {
-      execFileSync(configuredPath.trim(), [versionFlag], { stdio: 'ignore', timeout: 10000 });
-      return configuredPath.trim();
-    } catch {
-      return null;
-    }
-  }
-  try {
-    execFileSync(binaryName, [versionFlag], { stdio: 'ignore', timeout: 2000 });
-    return binaryName;
-  } catch {
-    return null;
-  }
-}
-
-function resolveDeploymentMode(): DeploymentMode {
-  const raw = (process.env.DEPLOYMENT_MODE || '').trim().toLowerCase();
-  if (raw === 'render-free' || raw === 'render') return 'render-free';
+export function resolveDeploymentMode(
+  configuredMode = process.env.DEPLOYMENT_MODE || '',
+  renderIndicator = process.env.RENDER
+): DeploymentMode {
+  const raw = configuredMode.trim().toLowerCase();
+  if (raw === 'render-free') return 'render-free';
+  if (raw === 'render') return 'render-free';
+  if (raw === 'render-paid' || raw === 'render-production') return 'render';
   if (raw === 'vps' || raw === 'production-vps') return 'vps';
   if (raw === 'local' || raw === 'local-windows' || raw === 'windows') return 'local';
-  if (process.env.RENDER === 'true') return 'render-free';
+  if (renderIndicator === 'true') return 'render-free';
   return 'local';
 }
 
+const ytdlpResolution = resolveBinary(
+  process.env.YTDLP_PATH,
+  'yt-dlp',
+  process.platform
+);
+const ffmpegResolution = resolveBinary(
+  process.env.FFMPEG_PATH,
+  'ffmpeg',
+  process.platform
+);
+const ffprobeResolution = resolveFfprobeBinary(
+  process.env.FFPROBE_PATH,
+  ffmpegResolution.executablePath,
+  process.platform
+);
+
+export const RUNTIME_TOOL_STATUS = {
+  platform: process.platform,
+  nodeVersion: process.version,
+  ytDlp: {
+    available: Boolean(ytdlpResolution.executablePath),
+    version: ytdlpResolution.version,
+    configured: ytdlpResolution.configured,
+    error: ytdlpResolution.error,
+  },
+  ffmpeg: {
+    available: Boolean(ffmpegResolution.executablePath),
+    version: ffmpegResolution.version,
+    configured: ffmpegResolution.configured,
+    error: ffmpegResolution.error,
+  },
+  ffprobe: {
+    available: Boolean(ffprobeResolution.executablePath),
+    version: ffprobeResolution.version,
+    configured: ffprobeResolution.configured,
+    error: ffprobeResolution.error,
+  },
+};
+
 const deploymentMode = resolveDeploymentMode();
+function readPositiveInteger(name: string, defaultValue: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return defaultValue;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(`${name} must be a positive integer.`);
+  }
+  return parsed;
+}
+
+const configuredJobTimeoutMs = readPositiveInteger(
+  'JOB_TIMEOUT_MS',
+  deploymentMode === 'render-free' ? RENDER_FREE_LIMITS.jobTimeoutMs : 1_800_000
+);
+const configuredMaxFileSizeMb = readPositiveInteger(
+  'MAX_FILE_SIZE_MB',
+  deploymentMode === 'render-free' ? RENDER_FREE_LIMITS.maxFileSizeMb : 2048
+);
+const configuredTemporaryDownloadTtlMinutes = readPositiveInteger(
+  'TEMP_DOWNLOAD_TTL_MINUTES',
+  30
+);
+const configuredTemporaryDownloadCleanupMinutes = readPositiveInteger(
+  'TEMP_DOWNLOAD_CLEANUP_INTERVAL_MINUTES',
+  5
+);
+const renderFreeLimits =
+  deploymentMode === 'render-free'
+    ? clampRenderFreeResourceLimits({
+        jobTimeoutMs: configuredJobTimeoutMs,
+        maxFileSizeMb: configuredMaxFileSizeMb,
+        temporaryFileTtlMinutes: configuredTemporaryDownloadTtlMinutes,
+        cleanupIntervalMinutes: configuredTemporaryDownloadCleanupMinutes,
+      })
+    : null;
+const jobTimeoutMs = renderFreeLimits?.jobTimeoutMs ?? configuredJobTimeoutMs;
+const maxFileSizeMb = renderFreeLimits?.maxFileSizeMb ?? configuredMaxFileSizeMb;
+const applicationRoot = path.resolve(process.cwd());
+const dataDirectory = path.resolve(applicationRoot, '.data');
+const temporaryDownloadsDirectory = path.resolve(
+  process.env.TEMP_DOWNLOADS_DIR ||
+    path.join(os.tmpdir(), 'universal-downloader-pro', 'downloads')
+);
+function isWithinDirectory(parent: string, candidate: string): boolean {
+  const relative = path.relative(parent, candidate);
+  return relative === '' ||
+    (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`));
+}
+if (
+  isWithinDirectory(applicationRoot, temporaryDownloadsDirectory) ||
+  isWithinDirectory(dataDirectory, temporaryDownloadsDirectory)
+) {
+  throw new Error('TEMP_DOWNLOADS_DIR must be outside application source and persistent data directories.');
+}
+const temporaryDownloadTtlMinutes =
+  renderFreeLimits?.temporaryFileTtlMinutes ?? configuredTemporaryDownloadTtlMinutes;
+const temporaryDownloadCleanupMinutes =
+  renderFreeLimits?.cleanupIntervalMinutes ?? configuredTemporaryDownloadCleanupMinutes;
 
 export const ENV = {
   NODE_ENV: process.env.NODE_ENV || 'development',
@@ -52,12 +141,8 @@ export const ENV = {
   REDIS_URL: process.env.REDIS_URL?.trim() || '',
   REDIS_QUEUE_ENABLED: process.env.REDIS_QUEUE_ENABLED !== 'false' && Boolean(process.env.REDIS_URL?.trim()),
   ALLOW_MEDIA_EXECUTION_ON_RENDER_FREE: process.env.ALLOW_MEDIA_EXECUTION_ON_RENDER_FREE === 'true',
-  JOB_TIMEOUT_MS:
-    Number(process.env.JOB_TIMEOUT_MS) ||
-    (deploymentMode === 'render-free' ? 90_000 : 1_800_000),
-  MAX_FILE_SIZE_MB:
-    Number(process.env.MAX_FILE_SIZE_MB) ||
-    (deploymentMode === 'render-free' ? 100 : 2048),
+  JOB_TIMEOUT_MS: jobTimeoutMs,
+  MAX_FILE_SIZE_MB: maxFileSizeMb,
   JWT_ACCESS_SECRET: process.env.JWT_ACCESS_SECRET?.trim() || EPHEMERAL_ACCESS_SECRET,
   JWT_REFRESH_SECRET: process.env.JWT_REFRESH_SECRET?.trim() || EPHEMERAL_REFRESH_SECRET,
   COOKIE_HMAC_SECRET: process.env.COOKIE_HMAC_SECRET?.trim() || EPHEMERAL_COOKIE_SECRET,
@@ -65,11 +150,15 @@ export const ENV = {
   GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET?.trim() || '',
   RESEND_API_KEY: process.env.RESEND_API_KEY?.trim() || '',
   EMAIL_FROM: process.env.EMAIL_FROM?.trim() || '',
-  ADSENSE_CLIENT_ID: process.env.VITE_ADSENSE_CLIENT_ID?.trim() || '',
-  DOWNLOADS_DIR: path.resolve(process.cwd(), 'server', 'downloads'),
+  DOWNLOADS_DIR: path.resolve(
+    temporaryDownloadsDirectory
+  ),
+  TEMP_DOWNLOAD_TTL_MS: temporaryDownloadTtlMinutes * 60 * 1000,
+  TEMP_DOWNLOAD_CLEANUP_INTERVAL_MS: temporaryDownloadCleanupMinutes * 60 * 1000,
   DATA_DIR: path.resolve(process.cwd(), '.data'),
-  YTDLP_BIN: detectBinary(process.env.YTDLP_PATH, 'yt-dlp'),
-  FFMPEG_BIN: detectBinary(process.env.FFMPEG_PATH, 'ffmpeg'),
+  YTDLP_BIN: ytdlpResolution.executablePath,
+  FFMPEG_BIN: ffmpegResolution.executablePath,
+  FFPROBE_BIN: ffprobeResolution.executablePath,
 };
 
 export function isHttpsRequest(req: Request): boolean {

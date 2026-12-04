@@ -4,7 +4,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { DashboardLayout } from '../components/LayoutShell';
 import { PasswordInput, PasswordPolicyFeedback } from '../components/PasswordInput';
 import { useApp } from '../context/AppContext';
-import { apiRequest, setInMemoryAccessToken } from '../lib/api';
+import { apiRequest } from '../lib/api';
 
 export function SettingsPage() {
   const { user, authLoading, refreshSession, pushToast } = useApp();
@@ -86,7 +86,6 @@ export function SettingsPage() {
   async function handleLogoutAll() {
     try {
       await apiRequest('/api/auth/logout-all', { method: 'POST' });
-      setInMemoryAccessToken(null);
       await refreshSession();
       pushToast({ type: 'info', title: 'Signed out from all devices' });
       navigate('/login');
@@ -114,7 +113,6 @@ export function SettingsPage() {
     setDeleting(true);
     try {
       await apiRequest('/api/auth/account', { method: 'DELETE' });
-      setInMemoryAccessToken(null);
       await refreshSession();
       pushToast({ type: 'info', title: 'Account deleted' });
       navigate('/');

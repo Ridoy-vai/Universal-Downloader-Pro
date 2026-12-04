@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { resolveEngineMode } from '../config/capabilities';
+import { RENDER_FREE_LIMITS, resolveEngineMode } from '../config/capabilities';
 import { ENV } from '../config/env';
 import { assertSafePublicUrl, resolveSafeDownloadPath } from '../utils/ssrf';
 import { createOutputFilename } from '../utils/filenames';
@@ -50,6 +50,29 @@ function getDirectoryEntries(directory: string): string[] {
   } catch {
     return [];
   }
+}
+
+export function getDirectorySizeBytes(directory: string): number {
+  let totalBytes = 0;
+  const visit = (currentDirectory: string) => {
+    for (const entry of fs.readdirSync(currentDirectory, { withFileTypes: true })) {
+      const entryPath = resolveSafeDownloadPath(currentDirectory, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        visit(entryPath);
+      } else if (entry.isFile()) {
+        try {
+          totalBytes += fs.statSync(entryPath).size;
+        } catch (error) {
+          if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
+            throw error;
+          }
+        }
+      }
+    }
+  };
+  visit(directory);
+  return totalBytes;
 }
 
 function logYtDlpFailure(details: {
@@ -161,19 +184,10 @@ function getPrintedFinalPath(
 }
 
 function getFfprobePath(): string {
-  if (!ENV.FFMPEG_BIN) {
-    throw new Error('FFmpeg is required to validate the downloaded media file.');
+  if (!ENV.FFPROBE_BIN) {
+    throw new Error('FFprobe is required to validate the downloaded media file.');
   }
-  const ffmpegPath = ENV.FFMPEG_BIN;
-  const hasDirectory = path.dirname(ffmpegPath) !== '.';
-  if (hasDirectory) {
-    const adjacentProbe = path.join(
-      path.dirname(ffmpegPath),
-      process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe'
-    );
-    if (fs.existsSync(adjacentProbe)) return adjacentProbe;
-  }
-  return process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe';
+  return ENV.FFPROBE_BIN;
 }
 
 async function validateFinalMediaFile(
@@ -488,6 +502,13 @@ export async function executeMediaExtraction(
   },
   callbacks: ExecutionCallbacks
 ): Promise<{ filePath: string; fileName: string; fileSizeBytes: number }> {
+  if (!ENV.FFMPEG_BIN || !ENV.FFPROBE_BIN) {
+    throw new Error('FFmpeg and FFprobe must be available before a download can start.');
+  }
+  if (!ENV.YTDLP_BIN && ENV.DEPLOYMENT_MODE !== 'local') {
+    throw new Error('yt-dlp is required for media downloads on this host.');
+  }
+
   const jobDir = resolveSafeDownloadPath(ENV.DOWNLOADS_DIR, params.jobId);
   fs.mkdirSync(jobDir, { recursive: true });
 
@@ -573,6 +594,8 @@ export async function executeMediaExtraction(
       callbacks.registerChild(child);
 
       let timedOut = false;
+      let temporaryStorageExceeded = false;
+      let temporaryStorageCheckError: Error | null = null;
       const timeoutHandle = setTimeout(() => {
         timedOut = true;
         terminateProcessTree(child).catch((err) => {
@@ -582,6 +605,35 @@ export async function executeMediaExtraction(
           );
         });
       }, ENV.JOB_TIMEOUT_MS);
+      const temporaryStorageMonitor =
+        ENV.DEPLOYMENT_MODE === 'render-free'
+          ? setInterval(() => {
+              if (temporaryStorageExceeded || temporaryStorageCheckError) return;
+              try {
+                const maxTemporaryBytes =
+                  RENDER_FREE_LIMITS.maxTemporaryStorageMb * 1024 * 1024;
+                if (getDirectorySizeBytes(jobDir) > maxTemporaryBytes) {
+                  temporaryStorageExceeded = true;
+                  terminateProcessTree(child).catch((err) => {
+                    console.error(
+                      `[yt-dlp] Failed stopping over-limit job ${params.jobId}:`,
+                      (err as Error).message
+                    );
+                  });
+                }
+              } catch (error) {
+                temporaryStorageCheckError =
+                  error instanceof Error ? error : new Error('Temporary storage size check failed.');
+                terminateProcessTree(child).catch((terminateError) => {
+                  console.error(
+                    `[yt-dlp] Failed stopping job ${params.jobId} after a storage check error:`,
+                    (terminateError as Error).message
+                  );
+                });
+              }
+            }, 250)
+          : null;
+      temporaryStorageMonitor?.unref();
 
       let failureReported = false;
       const reportFailure = (
@@ -646,11 +698,13 @@ export async function executeMediaExtraction(
 
       child.on('error', (err) => {
         clearTimeout(timeoutHandle);
+        if (temporaryStorageMonitor) clearInterval(temporaryStorageMonitor);
         const diagnostics = reportFailure(null, null, err.message);
         reject(new Error(diagnostics || err.message));
       });
       child.on('close', (code, signal) => {
         clearTimeout(timeoutHandle);
+        if (temporaryStorageMonitor) clearInterval(temporaryStorageMonitor);
         if (callbacks.isCancelled()) {
           const diagnostics = reportFailure(code, signal);
           reject(new Error(`Download cancelled by user.${diagnostics ? ` ${diagnostics}` : ''}`));
@@ -661,6 +715,22 @@ export async function executeMediaExtraction(
           reject(
             new Error(
               `Job terminated after exceeding host execution timeout (${Math.round(ENV.JOB_TIMEOUT_MS / 1000)}s).${diagnostics ? ` ${diagnostics}` : ''}`
+            )
+          );
+          return;
+        }
+        if (temporaryStorageExceeded) {
+          reject(
+            new Error(
+              `Temporary download data exceeded the Render Free per-job ceiling (${RENDER_FREE_LIMITS.maxTemporaryStorageMb} MB).`
+            )
+          );
+          return;
+        }
+        if (temporaryStorageCheckError) {
+          reject(
+            new Error(
+              `Could not enforce the Render Free temporary-storage limit: ${temporaryStorageCheckError.message}`
             )
           );
           return;

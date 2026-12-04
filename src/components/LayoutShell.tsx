@@ -15,6 +15,7 @@ import {
 import { Link, NavLink, useLocation } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
 import { AdSlot } from './AdSlot';
+import { publicFooterAdPlacement } from '../lib/ads/config';
 
 function CookieConsentBar() {
   const { cookieConsentRequired, cookieConsentAccepted, acceptCookieConsent } = useApp();
@@ -24,7 +25,8 @@ function CookieConsentBar() {
     <div className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-5 sm:max-w-md z-40 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121826] p-4 shadow-xl">
       <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
         We use strictly necessary HTTP-only cookies to enforce anonymous download quotas and keep
-        your session secure, plus optional advertising measurement.{' '}
+        your session secure. If production ads are enabled, third-party advertising cookies may also
+        be used.{' '}
         <Link to="/privacy" className="underline text-indigo-600 dark:text-indigo-400">
           Privacy Policy
         </Link>
@@ -44,12 +46,12 @@ function CookieConsentBar() {
 
 export function PublicLayout({ children }: { children: React.ReactNode }) {
   const { user, theme, toggleTheme } = useApp();
+  const location = useLocation();
+  const footerAdPlacement = publicFooterAdPlacement(location.pathname);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 dark:bg-[#0B0F17] dark:text-slate-100">
-      <AdSlot placement="header" />
-
       {/* Strict 3-Zone Top Bar Contract */}
       <header className="border-b border-slate-200 dark:border-slate-800/80 bg-white/90 dark:bg-[#0B0F17]/95 backdrop-blur-sm">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
@@ -153,9 +155,11 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
 
       <main className="min-w-0 flex-1">{children}</main>
 
-      <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 pb-6">
-        <AdSlot placement="footer" />
-      </div>
+      {footerAdPlacement && (
+        <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 py-8 sm:py-10">
+          <AdSlot placement={footerAdPlacement} />
+        </div>
+      )}
 
       <footer className="border-t border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#0B0F17]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">

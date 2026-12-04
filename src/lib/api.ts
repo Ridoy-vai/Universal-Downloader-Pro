@@ -1,8 +1,6 @@
-let inMemoryAccessToken: string | null = null;
-
 const RAW_API_BASE = (
-  (import.meta.env.NEXT_PUBLIC_API_URL as string | undefined) ||
-  (import.meta.env.VITE_API_URL as string | undefined) ||
+  (import.meta.env?.NEXT_PUBLIC_API_URL as string | undefined) ||
+  (import.meta.env?.VITE_API_URL as string | undefined) ||
   ''
 )
   .trim()
@@ -14,12 +12,8 @@ export function apiUrl(path: string): string {
   return RAW_API_BASE ? `${RAW_API_BASE}${normalized}` : normalized;
 }
 
-export function setInMemoryAccessToken(token: string | null): void {
-  inMemoryAccessToken = token;
-}
-
-export function getInMemoryAccessToken(): string | null {
-  return inMemoryAccessToken;
+export async function restoreAuthentication(): Promise<void> {
+  await apiRequest('/api/auth/refresh', { method: 'POST' });
 }
 
 export class ApiError extends Error {
@@ -41,10 +35,6 @@ async function rawFetch(path: string, init: RequestInit = {}): Promise<Response>
   if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  if (inMemoryAccessToken && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${inMemoryAccessToken}`);
-  }
-
   return fetch(apiUrl(path), {
     ...init,
     headers,
@@ -52,20 +42,21 @@ async function rawFetch(path: string, init: RequestInit = {}): Promise<Response>
   });
 }
 
-export async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
   let res = await rawFetch(path, init);
 
   if (res.status === 401 && !path.includes('/api/auth/refresh') && !path.includes('/api/auth/login')) {
     const refreshRes = await rawFetch('/api/auth/refresh', { method: 'POST' });
     if (refreshRes.ok) {
-      const refreshData = (await refreshRes.json()) as { accessToken?: string };
-      if (refreshData.accessToken) {
-        setInMemoryAccessToken(refreshData.accessToken);
-      }
       res = await rawFetch(path, init);
     }
   }
 
+  return res;
+}
+
+export async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await apiFetch(path, init);
   const contentType = res.headers.get('content-type') || '';
   const payload = contentType.includes('application/json')
     ? ((await res.json()) as Record<string, unknown>)

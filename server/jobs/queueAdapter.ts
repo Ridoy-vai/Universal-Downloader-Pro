@@ -1,7 +1,7 @@
 import { Queue, type ConnectionOptions } from 'bullmq';
 import { Redis, type RedisOptions } from 'ioredis';
 import { evaluateHostingCapabilities } from '../config/capabilities';
-import { ENV } from '../config/env';
+import { ENV, RUNTIME_TOOL_STATUS } from '../config/env';
 import { repo } from '../services/repository';
 import type { HostingCapabilitiesInfo } from '../../shared/types';
 
@@ -98,17 +98,22 @@ export function createWorkerRedisConnection(): Redis | null {
 }
 
 export function getCapabilities(): HostingCapabilitiesInfo {
-  return evaluateHostingCapabilities({
+  const capabilities = evaluateHostingCapabilities({
     deploymentMode: ENV.DEPLOYMENT_MODE,
     databaseMode: repo.getDatabaseMode(),
     ytdlpReady: Boolean(ENV.YTDLP_BIN),
     ffmpegReady: Boolean(ENV.FFMPEG_BIN),
+    ffprobeReady: Boolean(ENV.FFPROBE_BIN),
     redisConfigured: Boolean(ENV.REDIS_URL && ENV.REDIS_QUEUE_ENABLED),
     redisCompatible,
     redisStatusMessage,
     workerSeparated: ENV.WORKER_MODE === 'separate',
     allowRenderFreeMedia: ENV.ALLOW_MEDIA_EXECUTION_ON_RENDER_FREE,
   });
+  return {
+    ...capabilities,
+    runtimeTools: RUNTIME_TOOL_STATUS,
+  };
 }
 
 export async function closeQueueAdapter(): Promise<void> {

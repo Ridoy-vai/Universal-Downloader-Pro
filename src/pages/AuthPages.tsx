@@ -4,7 +4,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { PublicLayout } from '../components/LayoutShell';
 import { PasswordInput, PasswordPolicyFeedback } from '../components/PasswordInput';
 import { useApp } from '../context/AppContext';
-import { apiRequest, apiUrl, setInMemoryAccessToken } from '../lib/api';
+import { apiRequest, apiUrl } from '../lib/api';
 
 function AuthCardShell({
   title,
@@ -49,11 +49,10 @@ export function LoginPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiRequest<{ accessToken: string }>('/api/auth/login', {
+      await apiRequest('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({ email, password }),
       });
-      setInMemoryAccessToken(res.accessToken);
       await refreshSession();
       await refreshAds();
       pushToast({ type: 'success', title: 'Welcome back' });
@@ -192,7 +191,7 @@ export function RegisterPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiRequest<{ accessToken: string; verifyPreviewUrl?: string }>(
+      const res = await apiRequest<{ verifyPreviewUrl?: string }>(
         '/api/auth/register',
         {
           method: 'POST',
@@ -205,7 +204,6 @@ export function RegisterPage() {
           }),
         }
       );
-      setInMemoryAccessToken(res.accessToken);
       await refreshSession();
       await refreshAds();
       pushToast({
@@ -458,7 +456,6 @@ export function ResetPasswordPage() {
         method: 'POST',
         body: JSON.stringify({ token, password, confirmPassword }),
       });
-      setInMemoryAccessToken(null);
       window.history.replaceState(null, '', window.location.pathname);
       setDone(true);
       setTimeout(() => navigate('/login', { replace: true }), 1500);

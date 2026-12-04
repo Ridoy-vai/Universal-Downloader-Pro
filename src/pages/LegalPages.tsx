@@ -36,8 +36,9 @@ export function PrivacyPage() {
             3. Advertising & Consent
           </h2>
           <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-            Advertisement impressions and clicks are counted only when you consent and genuinely view
-            or click an advertisement. Pro subscribers receive a completely ad-free workspace.
+            Local test advertisements are clearly labeled previews and do not record views or clicks.
+            If production AdSense is enabled, Google may process data according to its policies and
+            the site's consent settings. Eligible ad-free subscribers do not see advertisements.
           </p>
         </section>
       </div>

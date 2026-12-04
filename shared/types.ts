@@ -23,6 +23,17 @@ export type AdPlacement =
   | 'footer'
   | 'user_dashboard';
 
+export type AdSlotPlacement =
+  | 'home_top'
+  | 'home_sidebar'
+  | 'home_middle'
+  | 'home_bottom'
+  | 'privacy_bottom'
+  | 'terms_bottom';
+
+export type AdMode = 'disabled' | 'test' | 'adsense';
+export type AdModeOverride = 'environment' | AdMode;
+
 export type AdType = 'image' | 'text' | 'adsense';
 
 export interface PublicUser {
@@ -115,6 +126,7 @@ export interface DownloadJobDTO {
   fileSizeBytes: number | null;
   fileName: string | null;
   downloadReady: boolean;
+  fileExpired?: boolean;
   errorMessage: string | null;
   createdAt: string;
   completedAt: string | null;
@@ -176,15 +188,32 @@ export interface SystemSettingsDTO {
   maxConcurrentDownloads: number;
   maxAllowedGuestQuality: VideoQuality;
   maxAllowedFreeQuality: VideoQuality;
-  adPlacements: Record<AdPlacement, boolean>;
-  adsenseClientId: string;
+  adsEnabled: boolean;
+  adModeOverride: AdModeOverride;
+  adsenseAutoAdsEnabled: boolean;
+  adPlacements: Record<AdSlotPlacement, boolean>;
   paymentGatewayConfigured: boolean;
   cookieConsentRequired: boolean;
 }
 
-export type DeploymentMode = 'local' | 'render-free' | 'vps';
+export type DeploymentMode = 'local' | 'render-free' | 'render' | 'vps';
 export type QueueMode = 'bullmq-redis' | 'mongodb-poll' | 'embedded-async';
 export type EngineMode = 'yt-dlp' | 'ffmpeg-preview' | 'metadata-only';
+
+export interface RuntimeExecutableStatus {
+  available: boolean;
+  version: string | null;
+  configured: boolean;
+  error: string | null;
+}
+
+export interface RuntimeToolStatus {
+  platform: string;
+  nodeVersion: string;
+  ytDlp: RuntimeExecutableStatus;
+  ffmpeg: RuntimeExecutableStatus;
+  ffprobe: RuntimeExecutableStatus;
+}
 
 export interface HostingCapabilitiesInfo {
   ok: boolean;
@@ -198,6 +227,8 @@ export interface HostingCapabilitiesInfo {
   engineMode: EngineMode;
   ytdlpReady: boolean;
   ffmpegReady: boolean;
+  ffprobeReady: boolean;
+  runtimeTools?: RuntimeToolStatus;
   mediaDownloadSupported: boolean;
   ephemeralStorageOnly: boolean;
   maxAllowedResolutionOnHost: VideoQuality;

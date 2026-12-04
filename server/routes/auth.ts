@@ -109,6 +109,10 @@ type PasswordResetRepository = Pick<
   | 'revokeAllUserTokens'
 >;
 type PasswordChangeRepository = Pick<Repository, 'updatePasswordForUser' | 'revokeAllUserTokens'>;
+type RefreshRepository = Pick<
+  Repository,
+  'findValidRefreshToken' | 'findUserById' | 'revokeRefreshToken' | 'getSettings' | 'getPlanByTier' | 'toPublicUser'
+>;
 
 function isDuplicateEmailError(err: unknown): boolean {
   if (!err || typeof err !== 'object' || !('code' in err) || err.code !== 11000) {
@@ -166,12 +170,11 @@ export function createRegistrationHandler(
       await repository.linkVisitorToUser(req.visitorId, user.id);
     }
 
-    const { accessToken } = await issueTokens(req, res, user);
+    await issueTokens(req, res, user);
     const settings = await repository.getSettings();
 
     res.status(201).json({
       user: repository.toPublicUser(user, settings.freeUserDailyLimit),
-      accessToken,
       verifyPreviewUrl: `/verify-email?token=${rawVerifyToken}`,
     });
   };
@@ -210,7 +213,7 @@ export function createLoginHandler(
       await repository.linkVisitorToUser(req.visitorId, user.id);
     }
 
-    const { accessToken } = await issueTokens(req, res, user);
+    await issueTokens(req, res, user);
     const settings = await repository.getSettings();
     const plan = await repository.getPlanByTier(user.planTier);
     const dailyLimit =
@@ -218,7 +221,6 @@ export function createLoginHandler(
 
     res.json({
       user: repository.toPublicUser(user, dailyLimit),
-      accessToken,
     });
   };
 }
@@ -290,23 +292,28 @@ router.post('/bootstrap-admin', asyncHandler(async (req: AuthenticatedRequest, r
     emailVerified: true,
   });
 
-  const { accessToken } = await issueAuthCookiesAndTokens(req, res, admin);
+  await issueAuthCookiesAndTokens(req, res, admin);
   const settings = await repo.getSettings();
 
   res.status(201).json({
     user: repo.toPublicUser(admin, settings.freeUserDailyLimit),
-    accessToken,
   });
 }));
 
-router.post('/logout', asyncHandler(async (req: AuthenticatedRequest, res) => {
-  const rawRefresh = req.cookies?.[REFRESH_COOKIE_NAME];
-  if (rawRefresh && typeof rawRefresh === 'string') {
-    await repo.revokeRefreshToken(hashToken(rawRefresh));
-  }
-  clearAuthCookies(req, res);
-  res.json({ ok: true });
-}));
+export function createLogoutHandler(
+  repository: Pick<Repository, 'revokeRefreshToken'> = repo
+) {
+  return async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    const rawRefresh = req.cookies?.[REFRESH_COOKIE_NAME];
+    if (rawRefresh && typeof rawRefresh === 'string') {
+      await repository.revokeRefreshToken(hashToken(rawRefresh));
+    }
+    clearAuthCookies(req, res);
+    res.json({ ok: true });
+  };
+}
+
+router.post('/logout', asyncHandler(createLogoutHandler()));
 
 router.post('/logout-all', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
   await repo.revokeAllUserTokens(req.authUser!.id);
@@ -314,44 +321,49 @@ router.post('/logout-all', requireAuth, asyncHandler(async (req: AuthenticatedRe
   res.json({ ok: true });
 }));
 
-router.post('/refresh', asyncHandler(async (req: AuthenticatedRequest, res) => {
-  const rawRefresh = req.cookies?.[REFRESH_COOKIE_NAME];
-  if (!rawRefresh || typeof rawRefresh !== 'string') {
-    res.status(401).json({ error: 'No refresh token provided.' });
-    return;
-  }
+export function createRefreshHandler(
+  repository: RefreshRepository = repo,
+  issueTokens: typeof issueAuthCookiesAndTokens = issueAuthCookiesAndTokens
+) {
+  return async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    const rawRefresh = req.cookies?.[REFRESH_COOKIE_NAME];
+    if (!rawRefresh || typeof rawRefresh !== 'string') {
+      res.status(401).json({ error: 'No refresh token provided.' });
+      return;
+    }
 
-  const stored = await repo.findValidRefreshToken(hashToken(rawRefresh));
-  if (!stored) {
-    clearAuthCookies(req, res);
-    res.status(401).json({ error: 'Session expired. Please sign in again.' });
-    return;
-  }
+    const stored = await repository.findValidRefreshToken(hashToken(rawRefresh));
+    if (!stored) {
+      clearAuthCookies(req, res);
+      res.status(401).json({ error: 'Session expired. Please sign in again.' });
+      return;
+    }
 
-  const user = await repo.findUserById(stored.userId);
-  if (
-    !user ||
-    user.status === 'blocked' ||
-    (stored.sessionVersion || 0) !== (user.sessionVersion || 0)
-  ) {
-    clearAuthCookies(req, res);
-    res.status(401).json({ error: 'Account unavailable.' });
-    return;
-  }
+    const user = await repository.findUserById(stored.userId);
+    if (
+      !user ||
+      user.status === 'blocked' ||
+      (stored.sessionVersion || 0) !== (user.sessionVersion || 0)
+    ) {
+      clearAuthCookies(req, res);
+      res.status(401).json({ error: 'Account unavailable.' });
+      return;
+    }
 
-  // Rotate refresh token
-  await repo.revokeRefreshToken(stored.tokenHash);
-  const { accessToken } = await issueAuthCookiesAndTokens(req, res, user);
-  const settings = await repo.getSettings();
-  const plan = await repo.getPlanByTier(user.planTier);
-  const dailyLimit =
-    user.planTier === 'free' ? settings.freeUserDailyLimit : plan.dailyDownloadLimit;
+    await repository.revokeRefreshToken(stored.tokenHash);
+    await issueTokens(req, res, user);
+    const settings = await repository.getSettings();
+    const plan = await repository.getPlanByTier(user.planTier);
+    const dailyLimit =
+      user.planTier === 'free' ? settings.freeUserDailyLimit : plan.dailyDownloadLimit;
 
-  res.json({
-    user: repo.toPublicUser(user, dailyLimit),
-    accessToken,
-  });
-}));
+    res.json({
+      user: repository.toPublicUser(user, dailyLimit),
+    });
+  };
+}
+
+router.post('/refresh', asyncHandler(createRefreshHandler()));
 
 export function createForgotPasswordHandler(
   repository: PasswordResetRepository = repo,

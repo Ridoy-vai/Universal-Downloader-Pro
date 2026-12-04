@@ -166,6 +166,15 @@ export function sanitizeFilename(name: string, fallback = 'media'): string {
 
 export function resolveSafeDownloadPath(baseDir: string, ...segments: string[]): string {
   const resolvedBase = path.resolve(baseDir);
+  if (
+    segments.some((segment) =>
+      path.isAbsolute(segment) ||
+      path.win32.isAbsolute(segment) ||
+      segment.split(/[\\/]+/).some((part) => part === '..')
+    )
+  ) {
+    throw new Error('Invalid file path outside download sandbox.');
+  }
   const resolvedTarget = path.resolve(resolvedBase, ...segments);
   if (
     resolvedTarget !== resolvedBase &&

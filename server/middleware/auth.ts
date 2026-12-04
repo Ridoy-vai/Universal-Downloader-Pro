@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { ENV, getCookieOptions } from '../config/env';
-import { repo, type StoredUser } from '../services/repository';
+import { repo, type Repository, type StoredUser } from '../services/repository';
 import { computeRemainingQuota } from '../../shared/downloaderLogic';
 import type { QuotaSummary } from '../../shared/types';
 
@@ -81,13 +81,14 @@ export function isSessionVersionCurrent(
 export async function issueAuthCookiesAndTokens(
   req: Request,
   res: Response,
-  user: StoredUser
-): Promise<{ accessToken: string }> {
+  user: StoredUser,
+  tokenRepository: Pick<Repository, 'saveRefreshToken'> = repo
+): Promise<void> {
   const accessToken = signAccessToken(user);
   const rawRefresh = signRefreshTokenRaw();
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
 
-  await repo.saveRefreshToken({
+  await tokenRepository.saveRefreshToken({
     userId: user.id,
     sessionVersion: user.sessionVersion || 0,
     tokenHash: hashToken(rawRefresh),
@@ -97,8 +98,6 @@ export async function issueAuthCookiesAndTokens(
 
   res.cookie(ACCESS_COOKIE_NAME, accessToken, getCookieOptions(req, 15 * 60 * 1000));
   res.cookie(REFRESH_COOKIE_NAME, rawRefresh, getCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
-
-  return { accessToken };
 }
 
 export function clearAuthCookies(req: Request, res: Response): void {

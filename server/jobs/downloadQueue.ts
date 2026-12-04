@@ -1,14 +1,21 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import type { ChildProcess } from 'node:child_process';
 import { Worker, type ConnectionOptions } from 'bullmq';
 import { ENV } from '../config/env';
+import {
+  getMaxConcurrentJobs,
+  RENDER_FREE_LIMITS,
+} from '../config/capabilities';
 import { repo, safeDatabaseErrorDetails, type StoredJob } from '../services/repository';
 import { executeMediaExtraction } from '../services/extractor';
-import { resolveSafeDownloadPath } from '../utils/ssrf';
 import { detectPlatform } from '../../shared/downloaderLogic';
 import type { DownloadStatus, MediaFormat } from '../../shared/types';
 import { terminateProcessTree } from '../utils/processTree';
+import {
+  TemporaryDownloadStorage,
+  TemporaryStorageBusyError,
+  type TemporaryCleanupResult,
+} from '../services/tempStorage';
 import {
   createWorkerRedisConnection,
   DOWNLOAD_QUEUE_NAME,
@@ -24,6 +31,13 @@ interface RunningJobHandle {
   termination: Promise<void> | null;
 }
 
+export class DownloadQueueCapacityError extends Error {
+  constructor() {
+    super('Render Free currently allows one active download. Wait for it to finish before starting another.');
+    this.name = 'DownloadQueueCapacityError';
+  }
+}
+
 const CANCELLABLE_JOB_STATUSES: DownloadStatus[] = [
   'queued',
   'analyzing',
@@ -33,44 +47,118 @@ const CANCELLABLE_JOB_STATUSES: DownloadStatus[] = [
 
 class DownloadQueueManager {
   private runningHandles = new Map<string, RunningJobHandle>();
-  private activeFileTransfers = new Map<string, number>();
+  private readonly storage = new TemporaryDownloadStorage(
+    ENV.DOWNLOADS_DIR,
+    ENV.TEMP_DOWNLOAD_TTL_MS
+  );
+  private lastCleanupAt: string | null = null;
+  private lastCleanupResult: (TemporaryCleanupResult & { success: true }) | {
+    success: false;
+    error: string;
+  } | null = null;
+  private storageWritable: boolean | null = null;
+  private storageWriteError: string | null = null;
   private cleanupTimer: NodeJS.Timeout | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private bullWorker: Worker | null = null;
   private pollingInFlight = false;
+  private freeAdmissionLocked = false;
 
-  startCleanupLoop(): void {
+  private getConcurrencyLimit(): number {
+    return getMaxConcurrentJobs(ENV.DEPLOYMENT_MODE);
+  }
+
+  async startCleanupLoop(): Promise<void> {
     if (this.cleanupTimer) return;
-    fs.mkdirSync(ENV.DOWNLOADS_DIR, { recursive: true });
+    await this.recoverInterruptedRenderFreeJobs();
+    await this.cleanupExpiredFiles();
+    try {
+      this.storage.verifyWritable();
+      this.storageWritable = true;
+      this.storageWriteError = null;
+    } catch (error) {
+      this.storageWritable = false;
+      this.storageWriteError = 'Temporary download directory is not writable.';
+      console.error('[Storage] Temporary directory write check failed:', error);
+    }
     this.cleanupTimer = setInterval(() => {
       this.cleanupExpiredFiles().catch((err) => {
         console.error('[Cleanup] Error cleaning temp files:', err);
       });
-    }, 5 * 60 * 1000);
+    }, ENV.TEMP_DOWNLOAD_CLEANUP_INTERVAL_MS);
     this.cleanupTimer.unref();
   }
 
-  async cleanupExpiredFiles(): Promise<void> {
-    if (!fs.existsSync(ENV.DOWNLOADS_DIR)) return;
-    const entries = fs.readdirSync(ENV.DOWNLOADS_DIR, { withFileTypes: true });
-    const maxAgeMs = 30 * 60 * 1000;
-    const now = Date.now();
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const dirPath = resolveSafeDownloadPath(ENV.DOWNLOADS_DIR, entry.name);
+  private async recoverInterruptedRenderFreeJobs(): Promise<void> {
+    if (ENV.DEPLOYMENT_MODE !== 'render-free') return;
+    const interruptedJobs = await repo.failInterruptedJobs();
+    for (const job of interruptedJobs) {
       try {
-        const stat = fs.statSync(dirPath);
-        if (
-          now - stat.mtimeMs > maxAgeMs &&
-          !this.runningHandles.has(entry.name) &&
-          !this.activeFileTransfers.has(entry.name)
-        ) {
-          fs.rmSync(dirPath, { recursive: true, force: true });
-        }
-      } catch {
-        // Ignore transient fs errors
+        this.storage.removeJobFiles(job.id);
+      } catch (error) {
+        console.error(
+          `[Cleanup] Failed removing interrupted Render Free job ${job.id}:`,
+          (error as Error).message
+        );
+      }
+      try {
+        await repo.recordDownloadHistory({
+          userId: job.userId,
+          visitorId: job.visitorId,
+          url: job.url,
+          platform: job.platform,
+          title: job.title,
+          channelName: job.channelName,
+          thumbnailUrl: job.thumbnailUrl,
+          format: job.format,
+          quality: job.quality,
+          fileSizeBytes: null,
+          status: 'failed',
+        });
+      } catch (error) {
+        console.error(
+          `[History] Failed recording interrupted Render Free job ${job.id}:`,
+          safeDatabaseErrorDetails(error)
+        );
       }
     }
+    if (interruptedJobs.length > 0) {
+      console.warn(
+        `[Worker] Marked ${interruptedJobs.length} interrupted Render Free job(s) as failed after restart.`
+      );
+    }
+  }
+
+  async cleanupExpiredFiles(): Promise<TemporaryCleanupResult> {
+    try {
+      const activeJobIds = new Set(this.runningHandles.keys());
+      const result = this.storage.cleanupExpired(activeJobIds);
+      this.lastCleanupAt = new Date().toISOString();
+      this.lastCleanupResult = { success: true, ...result };
+      return result;
+    } catch (error) {
+      this.lastCleanupAt = new Date().toISOString();
+      this.lastCleanupResult = {
+        success: false,
+        error: error instanceof Error ? error.message : 'Unknown cleanup error.',
+      };
+      throw error;
+    }
+  }
+
+  getStorageDiagnostics(activeDownloads: number) {
+    return {
+      ...this.storage.getStats(),
+      activeDownloads,
+      storageWritable: this.storageWritable,
+      storageWriteError: this.storageWriteError,
+      lastCleanupAt: this.lastCleanupAt,
+      lastCleanupResult: this.lastCleanupResult,
+    };
+  }
+
+  getStorageWritable(): boolean | null {
+    return this.storageWritable;
   }
 
   startEmbeddedWorkerIfNeeded(): void {
@@ -78,6 +166,8 @@ class DownloadQueueManager {
     const caps = getCapabilities();
     if (caps.queueMode === 'bullmq-redis' && !this.bullWorker) {
       this.startBullWorker();
+    } else if (ENV.DEPLOYMENT_MODE === 'render-free') {
+      this.startMongoPollLoop();
     }
   }
 
@@ -108,7 +198,7 @@ class DownloadQueueManager {
       },
       {
         connection: conn as unknown as ConnectionOptions,
-        concurrency: 2,
+        concurrency: this.getConcurrencyLimit(),
       }
     );
 
@@ -135,8 +225,9 @@ class DownloadQueueManager {
   }
 
   private async drainQueuedJobs(): Promise<void> {
-    if (this.runningHandles.size >= 2) return;
-    const queued = await repo.listQueuedJobs(2 - this.runningHandles.size);
+    const concurrencyLimit = this.getConcurrencyLimit();
+    if (this.runningHandles.size >= concurrencyLimit) return;
+    const queued = await repo.listQueuedJobs(concurrencyLimit - this.runningHandles.size);
     for (const q of queued) {
       const claimed = await repo.claimQueuedJob(q.id);
       if (claimed) {
@@ -206,10 +297,25 @@ class DownloadQueueManager {
       errorMessage: null,
       createdAt: now.toISOString(),
       completedAt: null,
-      expiresAt: new Date(now.getTime() + 30 * 60 * 1000).toISOString(),
+      expiresAt: new Date(now.getTime() + ENV.TEMP_DOWNLOAD_TTL_MS).toISOString(),
     };
 
-    await repo.createJob(job);
+    const freeMode = ENV.DEPLOYMENT_MODE === 'render-free';
+    if (freeMode && this.freeAdmissionLocked) {
+      throw new DownloadQueueCapacityError();
+    }
+    if (freeMode) this.freeAdmissionLocked = true;
+    try {
+      if (
+        freeMode &&
+        (await repo.countActiveJobsTotal()) >= RENDER_FREE_LIMITS.maxActiveJobs
+      ) {
+        throw new DownloadQueueCapacityError();
+      }
+      await repo.createJob(job);
+    } finally {
+      if (freeMode) this.freeAdmissionLocked = false;
+    }
 
     const caps = getCapabilities();
     if (caps.queueMode === 'bullmq-redis') {
@@ -223,7 +329,7 @@ class DownloadQueueManager {
       }
     }
 
-    if (!caps.workerSeparated) {
+    if (!caps.workerSeparated && !freeMode) {
       this.processJob(job.id).catch((err) => {
         console.error(`[Queue] Unexpected failure for job ${job.id}:`, err);
       });
@@ -236,7 +342,8 @@ class DownloadQueueManager {
     if (
       !job ||
       !CANCELLABLE_JOB_STATUSES.includes(job.status) ||
-      this.runningHandles.has(job.id)
+      this.runningHandles.has(job.id) ||
+      this.runningHandles.size >= this.getConcurrencyLimit()
     ) return;
 
     let finish!: () => void;
@@ -280,7 +387,14 @@ class DownloadQueueManager {
     }, 500);
     cancellationPoller.unref();
 
+    let releaseJobLease: (() => void) | null = null;
     try {
+      try {
+        releaseJobLease = this.storage.acquireJob(job.id);
+      } catch (error) {
+        if (error instanceof TemporaryStorageBusyError) return;
+        throw error;
+      }
       const started = await repo.updateJobIfStatuses(
         job.id,
         ['queued', 'analyzing'],
@@ -354,6 +468,7 @@ class DownloadQueueManager {
         }
       }
 
+      const completedAt = new Date();
       const completedJob = await repo.updateJobIfStatuses(job.id, ['finalizing'], {
         status: 'completed',
         progress: 100,
@@ -361,7 +476,8 @@ class DownloadQueueManager {
         etaText: '00:00',
         downloadReady: true,
         quotaCounted: true,
-        completedAt: new Date().toISOString(),
+        completedAt: completedAt.toISOString(),
+        expiresAt: new Date(completedAt.getTime() + ENV.TEMP_DOWNLOAD_TTL_MS).toISOString(),
       });
       if (!completedJob) {
         throw new Error('Job finalization lost its active state before completion.');
@@ -407,9 +523,8 @@ class DownloadQueueManager {
 
       const currentStatus = changed ? changed.status : (await repo.getJob(job.id))?.status;
       if (changed || currentStatus === 'cancelled') {
-        const jobDir = resolveSafeDownloadPath(ENV.DOWNLOADS_DIR, job.id);
         try {
-          fs.rmSync(jobDir, { recursive: true, force: true });
+          this.storage.removeJobFiles(job.id);
         } catch (cleanupErr) {
           console.error(
             `[Cleanup] Failed removing temporary files for job ${job.id}:`,
@@ -434,6 +549,7 @@ class DownloadQueueManager {
         }
       }
     } finally {
+      releaseJobLease?.();
       clearInterval(cancellationPoller);
       this.runningHandles.delete(job.id);
       handle.finish();
@@ -511,15 +627,17 @@ class DownloadQueueManager {
   }
 
   acquireFileTransfer(jobId: string): () => void {
-    this.activeFileTransfers.set(jobId, (this.activeFileTransfers.get(jobId) || 0) + 1);
+    const releaseStorageLease = this.storage.acquireTransfer(jobId);
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      const activeCount = this.activeFileTransfers.get(jobId) || 0;
-      if (activeCount <= 1) this.activeFileTransfers.delete(jobId);
-      else this.activeFileTransfers.set(jobId, activeCount - 1);
+      releaseStorageLease();
     };
+  }
+
+  cleanupJobFiles(jobId: string): boolean {
+    return this.storage.removeJobFiles(jobId);
   }
 
   async retryJob(existing: StoredJob): Promise<StoredJob> {

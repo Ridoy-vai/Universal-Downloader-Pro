@@ -1,7 +1,10 @@
 import type { Response } from 'express';
 import { z } from 'zod';
 import { checkDownloadAllowedOnHost } from '../config/capabilities';
-import { downloadQueue } from '../jobs/downloadQueue';
+import {
+  DownloadQueueCapacityError,
+  downloadQueue,
+} from '../jobs/downloadQueue';
 import { getCapabilities } from '../jobs/queueAdapter';
 import type { AuthenticatedRequest } from '../middleware/auth';
 import { repo, type StoredJob } from '../services/repository';
@@ -45,6 +48,7 @@ export function toPublicJob(job: StoredJob): DownloadJobDTO {
     fileSizeBytes: job.fileSizeBytes,
     fileName: job.fileName,
     downloadReady: job.downloadReady,
+    fileExpired: job.status === 'completed' && !job.filePath,
     errorMessage: job.errorMessage,
     createdAt: job.createdAt,
     completedAt: job.completedAt,
@@ -156,6 +160,13 @@ export function createDownloadStartHandler(
 
       res.status(202).json({ job: toPublicJob(job), quota });
     } catch (err) {
+      if (err instanceof DownloadQueueCapacityError) {
+        res.status(429).json({
+          error: err.message,
+          code: 'HOST_CAPACITY',
+        });
+        return;
+      }
       res.status(400).json({ error: (err as Error).message || 'Invalid target URL.' });
     }
   };

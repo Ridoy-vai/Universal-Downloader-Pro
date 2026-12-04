@@ -3,7 +3,7 @@ services:
     name: universal-downloader-pro-api
     runtime: node
     plan: free
-    buildCommand: npm ci && npm run build
+    buildCommand: npm ci && npm run render:install-tools && npm run build
     startCommand: npm run start:api
     healthCheckPath: /api/health
     envVars:
@@ -14,7 +14,23 @@ services:
       - key: WORKER_MODE
         value: embedded
       - key: ALLOW_MEDIA_EXECUTION_ON_RENDER_FREE
-        value: "false"
+        value: "true"
+      - key: JOB_TIMEOUT_MS
+        value: "90000"
+      - key: MAX_FILE_SIZE_MB
+        value: "50"
+      - key: TEMP_DOWNLOAD_TTL_MINUTES
+        value: "15"
+      - key: TEMP_DOWNLOAD_CLEANUP_INTERVAL_MINUTES
+        value: "2"
+      - key: YTDLP_VERSION
+        value: 2026.11.23
+      - key: YTDLP_PATH
+        value: .render-tools/yt-dlp
+      - key: FFMPEG_PATH
+        value: ffmpeg
+      - key: FFPROBE_PATH
+        value: ffprobe
       - key: REDIS_QUEUE_ENABLED
         value: "false"
       - key: MONGODB_URI

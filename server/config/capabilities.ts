@@ -7,11 +7,47 @@ import type {
   VideoQuality,
 } from '../../shared/types';
 
+export const RENDER_FREE_LIMITS = {
+  jobTimeoutMs: 90_000,
+  maxFileSizeMb: 50,
+  maxTemporaryStorageMb: 150,
+  maxConcurrentJobs: 1,
+  maxActiveJobs: 1,
+  maxTemporaryFileTtlMinutes: 15,
+  maxCleanupIntervalMinutes: 2,
+  maxResolution: '480p' as const,
+};
+
+export function clampRenderFreeResourceLimits(configured: {
+  jobTimeoutMs: number;
+  maxFileSizeMb: number;
+  temporaryFileTtlMinutes: number;
+  cleanupIntervalMinutes: number;
+}) {
+  return {
+    jobTimeoutMs: Math.min(configured.jobTimeoutMs, RENDER_FREE_LIMITS.jobTimeoutMs),
+    maxFileSizeMb: Math.min(configured.maxFileSizeMb, RENDER_FREE_LIMITS.maxFileSizeMb),
+    temporaryFileTtlMinutes: Math.min(
+      configured.temporaryFileTtlMinutes,
+      RENDER_FREE_LIMITS.maxTemporaryFileTtlMinutes
+    ),
+    cleanupIntervalMinutes: Math.min(
+      configured.cleanupIntervalMinutes,
+      RENDER_FREE_LIMITS.maxCleanupIntervalMinutes
+    ),
+  };
+}
+
+export function getMaxConcurrentJobs(deploymentMode: DeploymentMode): number {
+  return deploymentMode === 'render-free' ? RENDER_FREE_LIMITS.maxConcurrentJobs : 2;
+}
+
 export interface CapabilityInput {
   deploymentMode: DeploymentMode;
   databaseMode: 'mongodb' | 'local-store';
   ytdlpReady: boolean;
   ffmpegReady: boolean;
+  ffprobeReady?: boolean;
   redisConfigured: boolean;
   redisCompatible: boolean;
   redisStatusMessage: string;
@@ -47,6 +83,8 @@ export function resolveQueueMode(input: {
 }
 
 export function evaluateHostingCapabilities(input: CapabilityInput): HostingCapabilitiesInfo {
+  const ffprobeReady = input.ffprobeReady ?? input.ffmpegReady;
+  const mediaToolsReady = input.ytdlpReady && input.ffmpegReady && ffprobeReady;
   const engineMode = resolveEngineMode({
     deploymentMode: input.deploymentMode,
     ytdlpReady: input.ytdlpReady,
@@ -65,28 +103,38 @@ export function evaluateHostingCapabilities(input: CapabilityInput): HostingCapa
   let maxAllowedResolutionOnHost: VideoQuality = 'best';
 
   if (input.deploymentMode === 'render-free') {
-    maxAllowedResolutionOnHost = '720p';
+    maxAllowedResolutionOnHost = RENDER_FREE_LIMITS.maxResolution;
     limitations.push(
       'Render Free uses ephemeral disk storage; downloaded files are temporary and lost when instances sleep or redeploy.'
     );
     limitations.push(
       'Render Free spins down after 15 minutes of inactivity and enforces strict RAM (512 MB) and HTTP timeout ceilings.'
     );
-    if (!input.ytdlpReady || !input.allowRenderFreeMedia) {
+    if (!mediaToolsReady || !input.allowRenderFreeMedia) {
       mediaDownloadSupported = false;
       limitations.push(
-        'Long-running yt-dlp/FFmpeg extraction is disabled on Render Free compatibility mode. Use local Windows mode or a Linux VPS worker for media file extraction.'
+        'Media extraction requires yt-dlp, FFmpeg, FFprobe, and ALLOW_MEDIA_EXECUTION_ON_RENDER_FREE=true. Render Free can restart or spin down at any time.'
       );
     } else {
       limitations.push(
-        'Render Free extraction is capped at 720p single files without batch/playlist queues to prevent OOM termination.'
+        `Render Free extraction is restricted to one active job, single files up to ${RENDER_FREE_LIMITS.maxFileSizeMb} MB, ${RENDER_FREE_LIMITS.maxResolution} maximum, and ${Math.floor(RENDER_FREE_LIMITS.jobTimeoutMs / 1000)} seconds. Batch/playlist downloads are disabled. Filesystem and process lifetime are not guaranteed.`
       );
     }
-  } else if (input.deploymentMode === 'vps') {
-    if (!input.ytdlpReady) {
+  } else if (input.deploymentMode === 'render') {
+    if (!mediaToolsReady) {
       mediaDownloadSupported = false;
       limitations.push(
-        'yt-dlp binary not detected on VPS worker. Install yt-dlp and ffmpeg on your Linux VPS to enable media extraction.'
+        'Render media extraction requires yt-dlp, FFmpeg, and FFprobe to be available at startup.'
+      );
+    }
+    limitations.push(
+      'Render uses an ephemeral filesystem for temporary media; restarts or redeploys can interrupt active jobs. Keep the API and embedded worker on one service so temporary files can be delivered.'
+    );
+  } else if (input.deploymentMode === 'vps') {
+    if (!mediaToolsReady) {
+      mediaDownloadSupported = false;
+      limitations.push(
+        'yt-dlp, FFmpeg, and FFprobe must all be available on the VPS worker to enable media extraction.'
       );
     }
   } else {
@@ -94,10 +142,18 @@ export function evaluateHostingCapabilities(input: CapabilityInput): HostingCapa
     if (!input.ytdlpReady && !input.ffmpegReady) {
       mediaDownloadSupported = false;
       limitations.push('Install yt-dlp and ffmpeg locally to extract media streams.');
-    } else if (!input.ytdlpReady && input.ffmpegReady) {
+    } else if (input.ytdlpReady && !mediaToolsReady) {
+      mediaDownloadSupported = false;
+      limitations.push(
+        'yt-dlp, FFmpeg, and FFprobe must all be available locally before media downloads can start.'
+      );
+    } else if (!input.ytdlpReady && input.ffmpegReady && ffprobeReady) {
       limitations.push(
         'Running with FFmpeg local preview packager because yt-dlp is not installed in PATH.'
       );
+    } else if (!ffprobeReady) {
+      mediaDownloadSupported = false;
+      limitations.push('FFprobe is required to validate completed media files.');
     }
   }
 
@@ -123,6 +179,7 @@ export function evaluateHostingCapabilities(input: CapabilityInput): HostingCapa
     engineMode,
     ytdlpReady: input.ytdlpReady,
     ffmpegReady: input.ffmpegReady,
+    ffprobeReady,
     mediaDownloadSupported,
     ephemeralStorageOnly: input.deploymentMode !== 'vps',
     maxAllowedResolutionOnHost,
@@ -140,8 +197,8 @@ export function checkDownloadAllowedOnHost(
       status: 503,
       reason:
         caps.deploymentMode === 'render-free'
-          ? 'Media file extraction is disabled on Render Free compatibility hosting because free instances lack persistent workers and terminate long-running yt-dlp/FFmpeg jobs. Metadata inspection, auth, quotas, history, ads, and admin controls remain active; deploy the worker on a Linux VPS or run locally on Windows to extract files.'
-          : 'Media extraction binaries (yt-dlp/FFmpeg) are not installed on this worker.',
+          ? 'Media extraction is not enabled on this Render Free instance. Confirm yt-dlp, FFmpeg, and FFprobe are available and set ALLOW_MEDIA_EXECUTION_ON_RENDER_FREE=true to opt in to the strict Free-tier limits.'
+          : 'Required media executables (yt-dlp, FFmpeg, and FFprobe) are unavailable on this worker.',
     };
   }
 
@@ -150,8 +207,7 @@ export function checkDownloadAllowedOnHost(
       return {
         allowed: false,
         status: 422,
-        reason:
-          'Batch and playlist downloads are unsupported on Render Free due to memory and execution limits. Use a Linux VPS worker or local Windows mode.',
+        reason: 'Batch and playlist downloads are disabled on Render Free. Start one individual media download instead.',
       };
     }
     if (
@@ -163,7 +219,7 @@ export function checkDownloadAllowedOnHost(
       return {
         allowed: false,
         status: 422,
-        reason: `Resolution ${opts.requestedQuality} exceeds the Render Free ceiling (${caps.maxAllowedResolutionOnHost}). Select ${caps.maxAllowedResolutionOnHost} or lower, or deploy a VPS worker.`,
+        reason: `Resolution ${opts.requestedQuality} exceeds the Render Free ceiling (${caps.maxAllowedResolutionOnHost}). Select ${caps.maxAllowedResolutionOnHost} or lower.`,
       };
     }
   }

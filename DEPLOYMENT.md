@@ -9,14 +9,16 @@ Universal Downloader Pro is architected so you can deploy and verify the **full 
 | Mode | `DEPLOYMENT_MODE` | `WORKER_MODE` | Queue Engine | Media Extraction |
 | --- | --- | --- | --- | --- |
 | **Local Windows PC** | `local` | `embedded` or `separate` | `embedded-async` or `bullmq-redis` | Full `yt-dlp.exe` + `ffmpeg.exe` on your PC |
-| **Render Free (API Testing)** | `render-free` | `embedded` | `embedded-async` (or optional Upstash BullMQ) | Metadata & compatibility guardrails (`ALLOW_MEDIA_EXECUTION_ON_RENDER_FREE=false` default) |
+| **Render Free (bounded extraction test)** | `render-free` | `embedded` | `embedded-async` | Single, tightly capped job when the explicit media opt-in is enabled; no reliability guarantee |
+| **Render paid (single service)** | `render-paid` | `embedded` | `embedded-async` (or optional Upstash BullMQ) | Linux yt-dlp + FFmpeg + FFprobe; temporary files stay on the same service |
 | **Production Linux VPS** | `vps` | `separate` (`server.ts` + `worker.ts`) | `bullmq-redis` (with `mongodb-poll` fallback) | Full Linux `yt-dlp` + `ffmpeg` worker process |
 
 ### Key Separation & Portability Guarantees
 - **Frontend (`Vercel Free`)** connects to any API host via `NEXT_PUBLIC_API_URL` (also supports `VITE_API_URL`) with `credentials: 'include'`.
 - **API Server (`server.ts`)** handles auth, quotas, ads, admin, metadata inspection, and queueing.
-- **Background Worker (`worker.ts`)** executes `yt-dlp` and `FFmpeg` independently (`npm run start:worker`). On Render Free, heavy media execution is explicitly guarded and never fakes completion if the host terminates a process.
+- **Background Worker (`worker.ts`)** executes `yt-dlp` and `FFmpeg` independently (`npm run start:worker`). Render Free uses its embedded worker, a single-job cap, strict file/time limits, and output validation; a host restart can still interrupt a job.
 - **Health Check (`GET /api/health`)** reports `deploymentMode`, `databaseMode`, `queueMode`, `workerSeparated`, `redisCompatible`, `engineMode`, `mediaDownloadSupported`, and `limitations`.
+- The server and worker log their OS, Node.js and media-tool versions, plus the temporary directory write-check result at startup. The public health endpoint exposes tool availability/version and a storage-writable boolean, not executable paths or the storage directory. Administrators can inspect the directory, storage counts, and write status at `GET /api/admin/storage`.
 
 ---
 
@@ -55,26 +57,54 @@ Upstash Free provides serverless Redis with a **500,000 commands/month** ceiling
 
 ---
 
-## 4. Render Free Backend Setup (API & Compatibility Testing)
+## 4. Render Free Backend Setup (including bounded extraction tests)
 
 1. Push this repository to GitHub.
 2. In [Render](https://render.com/), choose **New -> Blueprint** (uses `/render.yaml`) OR **New -> Web Service**:
    - **Runtime**: Node
    - **Plan**: Free
-   - **Build Command**: `npm ci && npm run build`
+   - **Build Command**: `npm ci && npm run render:install-tools && npm run build`
    - **Start Command**: `npm run start:api`
    - **Health Check Path**: `/api/health`
 3. Configure Environment Variables (see `.env.render.example`):
    - `NODE_ENV=production`
    - `DEPLOYMENT_MODE=render-free`
    - `WORKER_MODE=embedded`
-   - `ALLOW_MEDIA_EXECUTION_ON_RENDER_FREE=false`
+   - `ALLOW_MEDIA_EXECUTION_ON_RENDER_FREE=true`
+   - `JOB_TIMEOUT_MS=90000`
+   - `MAX_FILE_SIZE_MB=50`
+   - `TEMP_DOWNLOAD_TTL_MINUTES=15`
+   - `TEMP_DOWNLOAD_CLEANUP_INTERVAL_MINUTES=2`
+   - `YTDLP_VERSION=2026.11.23`
+   - `YTDLP_PATH=.render-tools/yt-dlp`
+   - `FFMPEG_PATH=ffmpeg`
+   - `FFPROBE_PATH=ffprobe`
+   - `REDIS_QUEUE_ENABLED=false`
    - `MONGODB_URI=<your MongoDB Atlas M0 URI>`
    - `APP_URL=https://<your-render-service>.onrender.com`
    - `FRONTEND_URL=https://<your-vercel-app>.vercel.app`
    - `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, `COOKIE_HMAC_SECRET` (64-char random hex)
    - Optional: `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` (Authorized Redirect URI: `https://<your-render-service>.onrender.com/api/auth/google/callback`)
 4. Verify `https://<your-render-service>.onrender.com/api/health` returns JSON with `"ok": true` and `"deploymentMode": "render-free"`.
+
+### Render Free media toolchain and enforced limits
+
+The Render Blueprint uses Render's **native Node runtime**, not a Docker image. Render's [native Debian runtime](https://render.com/docs/native-runtimes) provides FFmpeg at build and runtime; its FFmpeg package also provides FFprobe. During the Linux build, `npm run render:install-tools` downloads the official yt-dlp Linux release selected by `YTDLP_VERSION` from `render.yaml`, verifies it against the release's published SHA-256 manifest, and installs it under `.render-tools/`. The build verifies that both `ffmpeg` and `ffprobe` are available; deployment fails early if any tool is missing. yt-dlp is installed once per build, never per download request. The application resolves platform-native executable names and supports `YTDLP_PATH`, `FFMPEG_PATH`, and `FFPROBE_PATH`; blank values use PATH discovery. The Blueprint supplies Linux defaults, and no Windows path is used on Render.
+
+The checked-in Free Blueprint explicitly opts into **best-effort bounded extraction**. This only makes the process executable; it is not evidence that a download will succeed on Render. It is constrained to:
+
+- One active job across the whole service (additional starts receive HTTP 429); no batch or playlist jobs.
+- MP4 up to 480p, with `best` and higher qualities rejected. MP3 remains available subject to the same size/time constraints.
+- A hard 90-second process timeout, 50 MB final output ceiling, and 150 MB temporary per-job directory ceiling. Temporary files expire after at most 15 minutes; cleanup runs at most every 2 minutes.
+- `WORKER_MODE=embedded` and no Redis dependency. The Render Free Blueprint configures `ALLOW_MEDIA_EXECUTION_ON_RENDER_FREE=true`; this guard can still be disabled with `false`.
+
+These are application limits, **not Render guarantees**. Render Free has 512 MB RAM and 0.1 CPU, sleeps after 15 minutes without inbound traffic, loses filesystem changes on sleep/restart/redeploy, and can restart a service at any time. A cold start takes about a minute. A 90-second app timeout does not guarantee Render will keep the process alive for 90 seconds; FFmpeg merging, provider throttling, network delays, OOM termination, or filesystem loss can make a job fail. The client polling the job keeps inbound traffic active during an open session, but closing the browser or a connection loss does not keep a Free instance alive. MongoDB Atlas keeps metadata/history, not media or process state. The downloader only marks success after yt-dlp exits successfully, a final file is found, FFprobe validates it, and the file size is within the limit.
+
+The script pins and checksum-verifies yt-dlp once during each build. To update it, change `YTDLP_VERSION` in `render.yaml` to an official stable release tag and redeploy. `YTDLP_PATH=.render-tools/yt-dlp`, `FFMPEG_PATH=ffmpeg`, and `FFPROBE_PATH=ffprobe` are configured by the Blueprint. Do not add a separate worker or Redis service for Free; the embedded worker shares the API instance's temporary filesystem.
+
+On Windows, leave these paths blank to discover tools from `PATH`, or set paths to your existing `yt-dlp.exe`, `ffmpeg.exe`, and `ffprobe.exe` installations in `.env`. A configured path is validated at startup and takes precedence over PATH. FFprobe is discovered beside configured FFmpeg when possible, then from PATH.
+
+Render Free media extraction is an experimental compatibility path only. This repository does not claim that Render Free can complete any particular download; confirm with a real deployment and a real supported media URL before relying on it.
 
 ---
 
@@ -84,8 +114,34 @@ Upstash Free provides serverless Redis with a **500,000 commands/month** ceiling
 2. Framework Preset: **Vite** (Output directory: `dist`, Build command: `npm run build`). `/vercel.json` is already included for React Router SPA rewrites.
 3. Add Environment Variables (see `.env.vercel.example`):
    - `NEXT_PUBLIC_API_URL=https://<your-render-service>.onrender.com` (no trailing slash)
-   - Optional: `VITE_ADSENSE_CLIENT_ID=ca-pub-xxxxxxxxxxxxxxxx`
+   - Add the frontend advertisement variables described below when configuring ads.
 4. Deploy. Update `FRONTEND_URL` on Render to match your exact `https://*.vercel.app` domain so CORS and Google OAuth redirects work with cookies enabled.
+
+### Advertisement Modes and AdSense Setup
+
+The advertisement provider is configured in the frontend build environment. `VITE_` values are public client-side configuration, not secrets. Do not put backend credentials in these variables.
+
+- **Local test placeholders** (default in `.env.example`): `VITE_AD_MODE=test`. The layouts are clearly marked `TEST ADVERTISEMENT`; they have no links, do not load Google's script, and do not record impressions or clicks.
+- **Disable ads**: set `VITE_AD_MODE=disabled`, or disable advertisements globally / individual placements in the admin Advertisement controls. Admins can choose `environment`, `disabled`, `test`, or `adsense` as a runtime override. To keep test mode isolated, an admin override cannot activate AdSense unless the frontend was built with `VITE_AD_MODE=adsense`.
+- **Prepare Auto Ads**: after Google approves the account and the exact domain, set `VITE_AD_MODE=adsense` and `VITE_ADSENSE_CLIENT_ID=ca-pub-...`. Then, in the AdSense dashboard, add/verify the domain and enable **Auto ads** for that site. In the Admin Console's Advertisements tab, enable global ads and **Google AdSense Auto Ads**. Auto Ads uses only that publisher ID; no `VITE_AD_SLOT_*` value is required. The app injects the official script once when an eligible Privacy or Terms route is reached, subject to consent and placement settings. Google chooses whether and where eligible ads serve; the app does not guarantee an impression or exact placement.
+
+- Set AdSense **Page exclusions** for every non-approved route, including `/`, `/contact`, `/login`, `/register`, `/forgot-password`, `/reset-password`, `/verify-email`, `/dashboard`, `/history`, `/settings`, `/subscription`, and `/admin`. The script remains loaded after SPA navigation, so route-based script injection alone cannot guarantee exclusions on later client-side routes. Keep only the content-bearing pages you have reviewed eligible. Use AdSense **Excluded areas** and disable overlay, anchor, vignette, side-rail, or intent-driven formats wherever they could overlap controls or interrupt the downloader experience.
+
+- **Post-download ads are intentionally not implemented.** A completion/transfer state is a task flow rather than a dedicated content page, and turning it into an ad transition risks violating the prohibition on ads on non-content pages or creating accidental clicks around download controls. Google's placement guidance also prohibits ads shown as a timed gate before downloads. The compliant alternative in this app is to keep the completion flow ad-free and use eligible ads only on reviewed, content-bearing informational pages, with clear separation from interactive controls.
+
+- **Manual display units (optional)**: if Auto Ads is disabled, configure responsive ad units with the corresponding slot IDs:
+  ```env
+  VITE_AD_SLOT_HOME_TOP=
+  VITE_AD_SLOT_HOME_SIDEBAR=
+  VITE_AD_SLOT_HOME_MIDDLE=
+  VITE_AD_SLOT_HOME_BOTTOM=
+  VITE_AD_SLOT_PRIVACY_BOTTOM=
+  VITE_AD_SLOT_TERMS_BOTTOM=
+  ```
+
+  Missing publisher or manual slot IDs leave the corresponding unit unrendered. The official AdSense script is added only when Auto Ads is eligible or a configured manual placement is rendered, and only once per page. Changing these values requires rebuilding/redeploying the frontend. The IDs are visible to site visitors by design; never store private keys or account credentials in `VITE_` values. If you use manual units, disable Auto Ads in the AdSense account to avoid Google placing additional ads outside this app's manual placements.
+
+Google must separately approve the AdSense account and domain, enable Auto ads for the site, and review the site's content and placements. Ads may not serve immediately even after approval. Auto Ads placements are ultimately controlled by Google and the account configuration; keep page exclusions and verify placement compliance before launch. No real AdSense serving, impressions, or revenue are simulated or guaranteed here. Local test placeholders are not Google test ads and should not be used to test real AdSense delivery.
 
 ---
 
@@ -114,7 +170,10 @@ To test real multi-resolution MP4/MP3 extractions locally using your Windows har
    - Terminal 1 (API + Vite UI): `npm run dev`
    - Terminal 2 (Media Worker): `npm run worker`
 6. Cancellation terminates the yt-dlp process tree (`taskkill /T /F` on Windows) and only cleans partial output after the worker process exits. Separate workers observe cancellation from the database.
-7. Completed files are streamed from the authenticated file endpoint. The app attempts one automatic browser download for jobs started in the current page; keep **Save File** as the manual fallback. Browsers do not provide a reliable event confirming that a download was saved, so the UI reports **Saving** rather than claiming **Saved**.
+7. Media output is written to a temporary directory outside the source tree. By default this is the OS temporary directory under `universal-downloader-pro/downloads`; set `TEMP_DOWNLOADS_DIR` to choose another location, `TEMP_DOWNLOAD_TTL_MINUTES` to configure file retention (default 30), and `TEMP_DOWNLOAD_CLEANUP_INTERVAL_MINUTES` to configure cleanup frequency (default 5). Completed media is removed after the server finishes streaming it to the browser. Interrupted transfers retain the file for manual **Save File** retries until TTL cleanup. Failed and cancelled job files are removed by the worker, and startup cleanup removes old orphan job directories without touching unrelated directories.
+8. Completed files are streamed from the authenticated file endpoint. The app attempts one automatic browser download for jobs started in the current page; keep **Save File** as the manual fallback. Browsers do not provide a reliable event confirming that a download was saved, so the UI reports **Saving** rather than claiming **Saved**. Download history and job metadata remain in MongoDB independently of the temporary media files.
+9. Render Free does not provide persistent disk storage. Temporary files can disappear when an ephemeral instance restarts, redeploys, or sleeps; this implementation does not assume persistent storage or guarantee a file remains available on that host.
+10. An authenticated administrator can inspect temporary storage counts and cleanup status at `GET /api/admin/storage`. The configured server path is returned only from this admin-protected endpoint.
 
 ### Downloader API Rate Limits
 
@@ -137,7 +196,7 @@ Rate-limited responses include a `Retry-After` header and a JSON retry delay. Th
 
 | Service | Free-Tier Ceiling | Impact on Universal Downloader Pro |
 | --- | --- | --- |
-| **Render Free** | 512 MB RAM, 0.1 CPU, 15-min idle spin-down, ephemeral disk, no permanent background worker | Cannot reliably run `yt-dlp` + `FFmpeg` 1080p/4K merges without OOM (`SIGKILL`) or HTTP timeouts. `render-free` blocks media extraction by default (`503` clear message) while keeping Auth, Quotas, Metadata Inspect, History, Ads, and Admin active. Even if `ALLOW_MEDIA_EXECUTION_ON_RENDER_FREE=true`, batches/playlists are blocked, quality is capped at `720p`, `JOB_TIMEOUT_MS=90000`, and files disappear on instance sleep. |
+| **Render Free** | 512 MB RAM, 0.1 CPU, 15-min idle spin-down, ephemeral disk, service can restart at any time | The Blueprint opts into best-effort extraction with one active single-file job, 480p max, 50 MB output, 150 MB temporary job data, and a 90-second process timeout. No batch/playlist jobs. OOM kills, provider throttling, cold starts, sleep, and filesystem loss can still interrupt jobs; these caps do not guarantee completion. |
 | **Vercel Free** | Static SPA / serverless timeout limits | Serves only the React frontend (`dist/`). Never runs `yt-dlp` or `FFmpeg`. |
 | **MongoDB Atlas M0** | 512 MB storage, 500 connections | Easily stores users, visitors, jobs metadata, history, ads, and plans for free testing. |
 | **Upstash Redis Free** | 500k commands/month, 256 MB | Compatible with BullMQ over `rediss://`, but an idle continuous worker consumes polling commands. Recommended only when actively processing jobs or on VPS Redis. |
@@ -202,5 +261,5 @@ When ready for unrestricted 1080p/4K/playlist/batch extraction:
    ```
 3. **Verify cross-origin auth & anonymous quota**:
    - Open your Vercel (or local) URL, verify header badge shows `3 / 3 free left`.
-   - Inspect a public YouTube/Vimeo URL. On Render Free (`render-free`), verify clicking Download reports the explicit Render Free compatibility error cleanly instead of faking success. On Windows Local / Linux VPS, verify MP4/MP3 extraction reaches `Completed`, decrements quota (`2 / 3`), and starts the browser download; use **Save File** if automatic saving is blocked.
+   - Inspect a supported public media URL. The Render Free Blueprint opts into a bounded real extraction attempt; verify a job reaches `Completed` only after a validated output file exists and is available for streaming. Failures, timeouts, missing binaries, or host termination must remain failed rather than completed. This is a deployment check, not covered by the local mocked tests.
    - Claim the first Admin account at `/admin` and verify Overview shows the active `deploymentMode`, `queueMode`, and `databaseMode`.
