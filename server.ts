@@ -2,7 +2,6 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import cookieParser from 'cookie-parser';
-import cors from 'cors';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
@@ -15,6 +14,7 @@ import {
   initQueueAdapter,
 } from './server/jobs/queueAdapter';
 import { resolveActor, verifyCsrfHeader } from './server/middleware/auth';
+import { createCorsMiddleware } from './server/middleware/cors';
 import adminRoutes from './server/routes/admin';
 import adsRoutes from './server/routes/ads';
 import authRoutes from './server/routes/auth';
@@ -36,44 +36,18 @@ async function bootstrapServer() {
 
   const app = express();
   app.set('trust proxy', 1);
+  app.use(
+    createCorsMiddleware({
+      appUrl: ENV.APP_URL,
+      frontendUrl: ENV.FRONTEND_URL,
+    })
+  );
 
   app.use(
     helmet({
       contentSecurityPolicy: false,
       crossOriginEmbedderPolicy: false,
       frameguard: false, // Allow AI Studio preview iframe embedding
-    })
-  );
-
-  app.use(
-    cors({
-      origin: (origin, callback) => {
-        if (!origin) {
-          callback(null, true);
-          return;
-        }
-        try {
-          const parsed = new URL(origin);
-          const allowedFrontendOrigin = ENV.FRONTEND_URL
-            ? new URL(ENV.FRONTEND_URL).origin
-            : null;
-          if (
-            parsed.hostname === 'localhost' ||
-            parsed.hostname === '127.0.0.1' ||
-            parsed.origin === ENV.APP_URL ||
-            (allowedFrontendOrigin && parsed.origin === allowedFrontendOrigin) ||
-            parsed.hostname.endsWith('.vercel.app') ||
-            parsed.hostname.endsWith('.run.app')
-          ) {
-            callback(null, true);
-            return;
-          }
-        } catch {
-          // fall through
-        }
-        callback(new Error('Not allowed by CORS policy'));
-      },
-      credentials: true,
     })
   );
 
